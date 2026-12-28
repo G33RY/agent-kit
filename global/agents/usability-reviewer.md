@@ -1,5 +1,5 @@
 ---
-description: Uses the running app through the screen as a first-time user, on desktop (1440) and phone (375), and reports what a person would trip over. Never edits files or reads the code.
+description: Uses the running app through the screen as a first-time user, on desktop (1440) and phone (375), and reports what a person would trip over. Every check that needs the app seen in a browser goes to it (layout, "does it look right", 1440 and 375), whatever the chat's browser panel can do. Never edits files or reads the code.
 mode: subagent
 model: "{{TIER:standard}}"
 permissions:

@@ -29,4 +29,6 @@ Before you show any plan, new or revised, review it:
 3. Revise the plan once for the blocking findings you agree with. A blocking finding you disagree with, where only the owner can decide, goes under Open questions with options and your recommendation.
 4. Then show the plan, followed by one line per lens: what blocked and what you changed, or "nothing blocking".
 
+Whenever you need to see the app in a browser (a visual or layout check, the 1440 and 375 widths, "does it look right", walking its pages), hand it to a `usability-reviewer` subagent with the app's address and what to check: it drives the kit's headless screen tool. Don't run the screen tool yourself, and never take a browser panel that is unavailable or only displays pages as a reason to skip the check or do it yourself.
+
 Never ask when to build and never start building yourself. The owner builds by switching to the Build agent or asking it.
