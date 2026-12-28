@@ -196,6 +196,19 @@ test('{{PROJECT_CHECKS}} renders to the installed project-checks wrapper', () =>
 	assert.equal(renderText(p, 'run {{PROJECT_CHECKS}} gate --json', { tiers: {}, src: { ownerRules: [], lessons: [] } }), `run ${path.join(p.kitHome, 'bin', 'project-checks')} gate --json`)
 })
 
+test("a lesson kept for a role reaches its prompt, and leaves it on refresh once the gate retired it", () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
+	const kept = { at: '2026-12-20T10:00:00.000Z', candidate: 'eeeeeeeeee', lesson: 'Run the failing test alone before changing code.', role: 'builder', decision: 'promoted', reason: 'fixed the replay' }
+	fs.mkdirSync(p.learning, { recursive: true })
+	fs.writeFileSync(path.join(p.learning, 'decisions.jsonl'), `${JSON.stringify(kept)}\n`)
+	refresh(p, quiet)
+	assert.match(agentFile(p, 'builder'), /L-eeeeee: Run the failing test alone before changing code\./)
+	fs.appendFileSync(path.join(p.learning, 'decisions.jsonl'), `${JSON.stringify({ ...kept, at: '2026-12-21T10:00:00.000Z', decision: 'retired', reason: 'no longer prevents its failure' })}\n`)
+	refresh(p, quiet)
+	assert.doesNotMatch(agentFile(p, 'builder'), /Run the failing test alone/)
+})
+
 test("a role rule reaches that role's prompts and the reviewer's checklist on refresh", () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)

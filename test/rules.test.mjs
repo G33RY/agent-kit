@@ -301,6 +301,24 @@ test('export writes the owner rules and the promoted system rules to one JSON fi
 	assert.ok(fs.existsSync(path.join(outDir, `agent-kit-learnings-${new Date().toISOString().slice(0, 10)}.json`)))
 })
 
+test('a lesson the gate retired is neither exported nor rendered into the system rules on import', () => {
+	const a = tmp()
+	run(a, 'add', '--text', EXIT_CODE_RULE, '--scope', 'global')
+	const retired = { at: '2026-12-21T10:00:00.000Z', candidate: 'dddddddddd', lesson: 'A lesson that stopped preventing its failure.', role: 'builder', decision: 'retired', reason: 'no longer prevents its failure' }
+	writeDecisions(a, [promoted('aaaaaaaaaa', 'Read the failing test output before changing code.'), promoted('dddddddddd', 'A lesson that stopped preventing its failure.'), retired])
+	const file = path.join(tmp(), 'learnings.json')
+	assert.equal(run(a, 'export', '--out', file).status, 0)
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).systemRules.map((d) => d.candidate), ['aaaaaaaaaa'])
+
+	const c = tmp()
+	run(c, 'add', '--text', 'Use pnpm for every new project.', '--scope', 'global')
+	writeDecisions(c, [promoted('dddddddddd', 'A lesson that stopped preventing its failure.'), retired])
+	assert.equal(run(c, 'import', file).status, 0)
+	const rules = fs.readFileSync(path.join(c, 'system-rules.md'), 'utf8')
+	assert.match(rules, /Read the failing test output before changing code\./)
+	assert.doesNotMatch(rules, /stopped preventing its failure/)
+})
+
 test('export refuses to write inside a git work tree unless --force, and says why', () => {
 	const dir = tmp()
 	run(dir, 'add', '--text', EXIT_CODE_RULE, '--scope', 'global')

@@ -18,7 +18,7 @@ import os from 'node:os'
 import { isDeepStrictEqual } from 'node:util'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { learningDir, MAX_LESSON_CHARS } from './lessons.mjs'
-import { decisions, renderSystemRules } from './promote-learnings.mjs'
+import { decisions, keptLessons, renderSystemRules } from './promote-learnings.mjs'
 
 export const SAME_RULE = 0.8 // word-Jaccard at or above this is a duplicate
 export const SIMILAR_RULE = 0.4 // shown beside a new rule as related
@@ -487,7 +487,7 @@ export function gitWorkTreeOf(target) {
 	return r.status === 0 ? r.stdout.trim() : null
 }
 
-const promotedDecisions = (env) => decisions({ learning: learningDir(env) }).filter((d) => d.decision === 'promoted')
+const promotedDecisions = (env) => keptLessons({ learning: learningDir(env) })
 
 export function exportData(store, systemRules, now = new Date()) {
 	return { kind: 'agent-kit-learnings', version: 1, exportedAt: now.toISOString(), ownerRules: store, systemRules }
@@ -553,7 +553,7 @@ function importSystemRules(env, dir, list) {
 	if (added.length) {
 		fs.mkdirSync(p.learning, { recursive: true })
 		fs.appendFileSync(path.join(p.learning, 'decisions.jsonl'), added.map((d) => `${JSON.stringify(d)}\n`).join(''))
-		writeAtomic(files(dir).systemRules, renderSystemRules(decisions(p).filter((d) => d.decision === 'promoted')))
+		writeAtomic(files(dir).systemRules, renderSystemRules(keptLessons(p)))
 	}
 	return { added: added.length, skipped: list.length - added.length }
 }
