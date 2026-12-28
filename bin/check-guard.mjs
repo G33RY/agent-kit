@@ -16,8 +16,8 @@ import { fileURLToPath } from 'node:url'
 
 const GIT_TIMEOUT_MS = 30_000
 const GIT_MAX_BUFFER = 64 * 1024 * 1024
-export const MAX_FILES = 500 // changed files inspected; beyond this the owner is asked
-export const MAX_FILE_BYTES = 1024 * 1024 // a larger file version is not read
+const MAX_FILES = 500 // changed files inspected; beyond this the owner is asked
+const MAX_FILE_BYTES = 1024 * 1024 // a larger file version is not read
 const TOO_LARGE = 'diff too large to inspect fully'
 
 export class GuardError extends Error {}
@@ -30,7 +30,7 @@ const PACKAGE_CHECK_KEYS = ['jest', 'c8', 'nyc', 'mocha', 'eslintConfig', 'prett
 const GATE_SCRIPT = /^(?:lint|typecheck|type-check|test|build|test:.+|lint:.+)$/
 const TS_FLAGS = ['strict', 'noImplicitAny', 'strictNullChecks']
 
-export const isTestPath = (file) => TEST_PATH.test(file)
+const isTestPath = (file) => TEST_PATH.test(file)
 const isCode = (file) => CODE_EXT.test(file)
 
 function git(dir, args) {
@@ -79,7 +79,7 @@ function addedLineNumbers(dir, base, from, to) {
 
 // Splits source into lines, each with its code (string contents blanked, comments removed)
 // and its comment text, so words inside strings never count as code or comments.
-export function scanLines(text, file) {
+function scanLines(text, file) {
 	const hash = HASH_COMMENT_EXT.test(file)
 	const result = []
 	let state = null // null | 'block' | '`' | "'''" | '"""'
@@ -156,7 +156,7 @@ const JS_CASE = /(?<![\w.$])([xf]?)(it|test|specify|describe|context|suite)((?:\
 const PY_CASE = /^([ \t]*)(?:async\s+)?def\s+(test\w*)\s*\(/gm
 const GO_CASE = /^func\s+(Test\w*)\s*\(/gm
 
-export function testCases(text, file) {
+function testCases(text, file) {
 	const cases = []
 	const lineAt = lineIndex(text)
 	if (/\.py$/.test(file)) {
@@ -473,7 +473,7 @@ function parseArgs(argv) {
 
 const USAGE = 'usage: check-guard --dir <repo> --base <ref> [--json]'
 
-export function main(argv, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n')) {
+function main(argv, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n')) {
 	let args
 	try {
 		args = parseArgs(argv)
