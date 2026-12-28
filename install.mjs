@@ -38,6 +38,16 @@ const AGENTS = [
 	['lesson-scribe', 'lesson-scribe agent (writes candidate lessons only)'],
 	['case-writer', 'case-writer agent (writes replay probes for the gate; no tools)'],
 	['principles-editor', 'principles-editor agent (the only agent that may edit the Principles)'],
+	['plan-reviewer', 'plan-reviewer agent (one lens per call; the Plan agent runs three before showing a plan; no edit)'],
+	['designer', 'designer agent (only when the owner asks for a design; no edit)'],
+]
+
+const COMMANDS = [
+	['learn', '/learn command (save a standing rule from the owner)'],
+	['review', '/review command (runs the checks itself, then reviews under the strict contract)'],
+	['usability', '/usability command (the app in a browser at 1440 and 375; fails if it cannot)'],
+	['plan-review', "/plan-review command (the plan review on the chat's latest plan)"],
+	['lessons', "/lessons command (this session's failures to candidate lessons)"],
 ]
 
 export function paths(home = os.homedir(), configDir) {
@@ -89,7 +99,7 @@ export function desiredFiles(p) {
 	]
 	return [
 		{ target: p.principles, content: render('global/AGENTS.md'), what: 'Principles (the one global file; OpenChamber Settings → Behavior edits it)' },
-		{ target: path.join(p.oc, 'commands', 'learn.md'), content: render('global/commands/learn.md'), what: '/learn command' },
+		...COMMANDS.map(([name, what]) => ({ target: path.join(p.oc, 'commands', `${name}.md`), content: render(`global/commands/${name}.md`), what })),
 		...AGENTS.map(agent),
 		{ target: p.plugin, content: render('global/plugins/agent-kit/index.js'), what: 'agent-kit plugin (package check, web and shell guards, explore nudge, push, done and escalation gates)' },
 		{ target: p.pluginConfig, content: json({ ...PLUGIN_SETTINGS, projectChecks: path.join(p.kitHome, 'bin', 'project-checks.mjs'), logFile: path.join(p.kitHome, 'plugin.log') }), what: "the plugin's settings" },
@@ -97,6 +107,7 @@ export function desiredFiles(p) {
 		...tool('lessons', 'candidate lessons tool'),
 		...tool('screen', 'screen tool (a browser driven by visible text)'),
 		...tool('promote-learnings', 'promote-learnings gate'),
+		{ target: path.join(p.kitHome, 'bin', 'check-guard.mjs'), content: render('bin/check-guard.mjs'), what: 'protected-checks guard (module of the project-checks tool)' },
 		{ target: path.join(p.kitHome, 'bin', 'prices.mjs'), content: render('bin/prices.mjs'), what: 'list prices for token usage' },
 		{ target: path.join(p.kitHome, 'gate', 'fixed-cases.json'), content: render('gate/fixed-cases.json'), what: "the gate's fixed test set" },
 		{ target: path.join(p.kitHome, 'package.json'), content: json({ name: 'agent-kit-home', private: true, dependencies: DEPS }), what: 'pinned tools: playwright-core (screen), ast-grep (codemods)' },

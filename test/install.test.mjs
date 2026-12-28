@@ -136,8 +136,25 @@ test('Plan, Build and Research are the visible agents; Plan carries the planner 
 	assert.match(plan, /`## Need`[\s\S]*`## Acceptance checks`[\s\S]*`## Steps`/)
 	assert.match(agentFile(p, 'build'), /You are the builder[\s\S]*## In the Build chat/)
 	assert.match(agentFile(p, 'research'), /mode: primary/)
-	for (const name of ['planner', 'builder', 'reviewer', 'usability-reviewer', 'lesson-scribe', 'case-writer', 'principles-editor', 'rules-keeper', 'web']) assert.match(agentFile(p, name), /mode: subagent/, name)
+	for (const name of ['planner', 'builder', 'reviewer', 'usability-reviewer', 'lesson-scribe', 'case-writer', 'principles-editor', 'rules-keeper', 'web', 'plan-reviewer', 'designer']) assert.match(agentFile(p, name), /mode: subagent/, name)
 	for (const name of fs.readdirSync(path.join(p.oc, 'agents'))) assert.doesNotMatch(read(path.join(p.oc, 'agents', name)), /\{\{/, `${name} is fully rendered`)
+})
+
+test('the slash commands /review, /usability, /plan-review, /lessons and /learn are installed, fully rendered', () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
+	for (const name of ['review', 'usability', 'plan-review', 'lessons', 'learn']) {
+		const file = path.join(p.oc, 'commands', `${name}.md`)
+		assert.ok(fs.existsSync(file), `/${name}`)
+		assert.doesNotMatch(read(file), /\{\{/, `/${name} is fully rendered`)
+	}
+	assert.match(read(path.join(p.oc, 'commands', 'review.md')), new RegExp(`${p.projectChecksTool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} gate`))
+})
+
+test('the protected-checks module is installed next to the project-checks tool that imports it', () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
+	assert.equal(read(path.join(p.kitHome, 'bin', 'check-guard.mjs')), fs.readFileSync(new URL('../bin/check-guard.mjs', import.meta.url), 'utf8'))
 })
 
 test('tiers: the planner is pinned to strong, helpers to cheap, and a tier the owner lacks is added without touching theirs', () => {
