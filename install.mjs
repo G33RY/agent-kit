@@ -14,16 +14,16 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { renderSystemRules } from './bin/promote-learnings.mjs'
-import { KIT, TIER_NAMES, loadTiers, renderFile, renderFeature } from './lib/render.mjs'
+import { KIT, TIER_NAMES, loadTiers, renderFile } from './lib/render.mjs'
 
-export { renderFeature, TIER_NAMES }
+export { TIER_NAMES }
 
 export const PLAYWRIGHT_VERSION = '1.64.0'
 export const AST_GREP_VERSION = '0.51.4'
 const DEPS = { 'playwright-core': PLAYWRIGHT_VERSION, '@ast-grep/cli': AST_GREP_VERSION }
 // The plugin's settings. Thresholds come from measurement: 12 searches in a row is longer than
 // 97% of past hunts; 12 files is past three quarters of past fix commits.
-const PLUGIN_SETTINGS = { featureWorkflow: 'feature', exploreThreshold: 12, escalationFiles: 12, reviewerAgent: 'reviewer', reviewerTier: 'standard', checkTimeoutMs: 900_000, lookupTimeoutMs: 15_000 }
+const PLUGIN_SETTINGS = { exploreThreshold: 12, escalationFiles: 12, checkTimeoutMs: 900_000, lookupTimeoutMs: 15_000 }
 const AGENTS = [
 	['plan', 'Plan agent (visible; the planner in chat; default for new chats)'],
 	['build', 'Build agent (visible; the builder in chat)'],
@@ -53,6 +53,7 @@ export function paths(home = os.homedir(), configDir) {
 		lessonsTool: path.join(kitHome, 'bin', 'lessons'),
 		screenTool: path.join(kitHome, 'bin', 'screen'),
 		promoteTool: path.join(kitHome, 'bin', 'promote-learnings'),
+		projectChecksTool: path.join(kitHome, 'bin', 'project-checks'),
 		astGrep: path.join(kitHome, 'node_modules', '.bin', 'ast-grep'),
 		plugin: path.join(oc, 'plugins', 'agent-kit', 'index.js'),
 		pluginConfig: path.join(kitHome, 'plugin.json'),
@@ -60,7 +61,8 @@ export function paths(home = os.homedir(), configDir) {
 		systemRules: path.join(oc, 'rules', 'system-rules.md'),
 		learning: path.join(oc, 'learning'),
 		tiers: path.join(kitHome, 'tiers.json'),
-		projects: path.join(kitHome, 'projects.json'),
+		// Where an earlier kit listed the projects it put a feature workflow in; apply retires it.
+		oldProjects: path.join(kitHome, 'projects.json'),
 		config: path.join(oc, 'opencode.json'),
 		claudeFallback: path.join(home, '.claude', 'CLAUDE.md'),
 	}
@@ -79,20 +81,18 @@ function writeAtomic(file, content, mode = 0o644) {
 
 // Files the kit owns, rendered for this machine.
 export function desiredFiles(p) {
-	const { tiers } = loadTiers(p)
 	const render = (rel) => renderFile(p, rel)
 	const agent = ([name, what]) => ({ target: path.join(p.oc, 'agents', `${name}.md`), content: render(`global/agents/${name}.md`), what })
 	const tool = (name, what) => [
 		{ target: path.join(p.kitHome, 'bin', `${name}.mjs`), content: render(`bin/${name}.mjs`), what },
 		{ target: path.join(p.kitHome, 'bin', name), content: render(`bin/${name}`), what: `${what} (wrapper)`, mode: 0o755 },
 	]
-	const { reviewerTier, ...settings } = PLUGIN_SETTINGS
 	return [
 		{ target: p.principles, content: render('global/AGENTS.md'), what: 'Principles (the one global file; OpenChamber Settings → Behavior edits it)' },
 		{ target: path.join(p.oc, 'commands', 'learn.md'), content: render('global/commands/learn.md'), what: '/learn command' },
 		...AGENTS.map(agent),
-		{ target: p.plugin, content: render('global/plugins/agent-kit/index.js'), what: 'agent-kit plugin (package check, web guard, explore nudge, build trigger, push, done and escalation gates)' },
-		{ target: p.pluginConfig, content: json({ ...settings, reviewerModel: tiers[reviewerTier], logFile: path.join(p.kitHome, 'plugin.log') }), what: "the plugin's settings" },
+		{ target: p.plugin, content: render('global/plugins/agent-kit/index.js'), what: 'agent-kit plugin (package check, web and shell guards, explore nudge, push, done and escalation gates)' },
+		{ target: p.pluginConfig, content: json({ ...PLUGIN_SETTINGS, projectChecks: path.join(p.kitHome, 'bin', 'project-checks.mjs'), logFile: path.join(p.kitHome, 'plugin.log') }), what: "the plugin's settings" },
 		...tool('rules', 'owner rules tool'),
 		...tool('lessons', 'candidate lessons tool'),
 		...tool('screen', 'screen tool (a browser driven by visible text)'),
@@ -183,7 +183,7 @@ export function plan(p, { force = false } = {}) {
 	const { added } = loadTiers(p)
 	steps.push({ kind: 'tiers', state: !fs.existsSync(p.tiers) ? 'create' : added.length ? 'update' : 'keep', target: p.tiers, added })
 	steps.push({ kind: 'deps', state: depsCurrent(p) ? 'current' : 'install', target: path.join(p.kitHome, 'node_modules') })
-	for (const proj of listProjects(p)) steps.push({ kind: 'workflow', state: workflowState(p, proj), target: proj.file })
+	for (const proj of oldWorkflows(p)) steps.push({ kind: 'old-workflow', state: proj.state, target: proj.file })
 	return steps
 }
 
@@ -194,48 +194,29 @@ function depsCurrent(p) {
 	})
 }
 
-// ---- feature.js in projects: rendered with the owner's tiers and checklists, refreshed on apply ----
+// ---- the retired feature workflow: an earlier kit wrote feature.js into registered projects ----
 
-export function listProjects(p) {
-	const raw = read(p.projects)
-	return raw ? JSON.parse(raw).projects : []
+// Each registered feature.js: 'remove' when still exactly what the kit wrote, 'kept' when edited.
+function oldWorkflows(p) {
+	const raw = read(p.oldProjects)
+	if (raw === null) return []
+	return JSON.parse(raw)
+		.projects.filter((proj) => fs.existsSync(proj.file))
+		.map((proj) => ({ ...proj, state: sha(read(proj.file)) === proj.sha256 ? 'remove' : 'kept (edited)' }))
 }
 
-function saveProjects(p, list) {
-	writeAtomic(p.projects, json({ projects: list }))
-}
-
-function workflowState(p, proj) {
-	const cur = read(proj.file)
-	if (cur === null) return 'missing'
-	if (cur === renderFeature(p)) return 'current'
-	return sha(cur) === proj.sha256 ? 'update' : 'edited'
-}
-
-export function addWorkflow(p, repo, { force = false } = {}) {
-	const root = path.resolve(repo)
-	const file = path.join(root, '.openchamber', 'workflows', 'feature.js')
-	const prev = listProjects(p).find((x) => x.file === file)
-	const cur = read(file)
-	const content = renderFeature(p)
-	if (cur !== null && cur !== content && !force && (!prev || sha(cur) !== prev.sha256)) throw new Error(`${file} was edited or not written by agent-kit; compare it, then pass --force`)
-	writeAtomic(file, content)
-	saveProjects(p, [...listProjects(p).filter((x) => x.file !== file), { root, file, sha256: sha(content) }])
-	return file
-}
-
-function refreshProjects(p, log) {
-	const list = listProjects(p)
-	for (const proj of list) {
-		const state = workflowState(p, proj)
-		if (state === 'update') {
-			const content = renderFeature(p)
-			writeAtomic(proj.file, content)
-			proj.sha256 = sha(content)
-			log(`updated              ${proj.file}`)
-		} else if (state === 'edited') log(`kept (edited)        ${proj.file}  (run bin/workflow-add.mjs ${proj.root} --force to replace)`)
+// Removes the untouched ones (and the folders the kit made for them, when left empty), keeps the
+// edited ones, reports each, then removes the list: nothing of the kit stays in a project.
+function retireWorkflows(p, log) {
+	if (!fs.existsSync(p.oldProjects)) return
+	for (const proj of oldWorkflows(p)) {
+		if (proj.state === 'remove') {
+			fs.rmSync(proj.file)
+			for (const dir of [path.dirname(proj.file), path.dirname(path.dirname(proj.file))]) if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir)
+			log(`removed              ${proj.file}  (the retired feature workflow)`)
+		} else log(`kept (edited)        ${proj.file}  (the retired feature workflow, edited since the kit wrote it; delete it there if unwanted)`)
 	}
-	if (list.length) saveProjects(p, list.filter((x) => fs.existsSync(x.file)))
+	fs.rmSync(p.oldProjects)
 }
 
 function describe(steps, p) {
@@ -248,7 +229,7 @@ function describe(steps, p) {
 		if (s.kind === 'rules') line('owner rules store; never removed by uninstall')
 		if (s.kind === 'tiers') line(s.added?.length ? `owner model tiers; adds ${s.added.join(', ')} with the kit's default; never overwrites a tier` : 'owner model tiers; never overwritten or removed')
 		if (s.kind === 'deps') line(Object.entries(DEPS).map(([n, v]) => `${n} ${v}`).join(', '))
-		if (s.kind === 'workflow') line("feature.js rendered with the owner's tiers and checklists")
+		if (s.kind === 'old-workflow') line(s.state === 'remove' ? 'the retired feature workflow, unchanged since the kit wrote it' : 'the retired feature workflow, edited since the kit wrote it; never removed')
 	}
 	const global = fs.existsSync(p.principles) ? p.principles : fs.existsSync(p.claudeFallback) ? `${p.claudeFallback} (fallback)` : 'none'
 	out.push(`OpenCode's global file now: ${global}`)
@@ -329,14 +310,14 @@ export function apply(p, { force = false, deps = true, log = console.log } = {})
 	if (deps && steps.find((s) => s.kind === 'deps').state === 'install') {
 		execFileSync('npm', ['install', '--prefix', p.kitHome, '--no-audit', '--no-fund', '--prefer-offline', '--silent'], { stdio: 'ignore', timeout: 600_000 })
 	}
-	refreshProjects(p, log)
+	retireWorkflows(p, log)
 	log(describe(steps, p))
 	return steps
 }
 
 const defaultTiersFile = () => JSON.parse(fs.readFileSync(path.join(KIT, 'global', 'tiers.default.json'), 'utf8'))
 
-// After a rules, lessons or tiers change: re-render the kit's files and the projects' feature.js.
+// After a rules, lessons or tiers change: re-render the kit's files.
 // Touches only files the kit wrote and nobody edited since; config, deps and settings stay as they are.
 export function refresh(p, { log = console.log } = {}) {
 	const manifest = loadManifest(p)
@@ -346,7 +327,7 @@ export function refresh(p, { log = console.log } = {}) {
 	writeAtomic(p.manifest, json(manifest))
 	for (const s of steps.filter((x) => x.state === 'update')) log(`updated              ${s.target}`)
 	for (const s of steps.filter((x) => x.state === 'blocked')) log(`kept (edited)        ${s.target}  (install.sh apply --force replaces it)`)
-	refreshProjects(p, log)
+	retireWorkflows(p, log)
 	return steps
 }
 
@@ -434,7 +415,6 @@ export async function uninstall(p, { force = false, log = console.log, fetchImpl
 	}
 	for (const f of ['node_modules', 'package-lock.json']) fs.rmSync(path.join(p.kitHome, f), { recursive: true, force: true })
 	log(`kept       ${p.rulesDir} (owner rules and gate-promoted system rules), ${p.learning} (lessons and gate decisions), ${p.tiers} (owner model tiers)`)
-	for (const proj of listProjects(p)) log(`kept       ${proj.file} (a project file; delete it there if unwanted)`)
 }
 
 // ---- verify: what a new chat will get, read from OpenCode itself (no model call) ----

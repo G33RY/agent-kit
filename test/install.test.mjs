@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { load as loadRules, save as saveRules, add as addRule } from '../bin/rules.mjs'
-import { paths, plan, apply, uninstall, addWorkflow, renderFeature, refresh, applyOpenChamber, verify } from '../install.mjs'
+import { paths, plan, apply, uninstall, refresh, applyOpenChamber, verify } from '../install.mjs'
+import { renderText } from '../lib/render.mjs'
 
 function sandbox({ agents, config } = {}) {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-install-'))
@@ -79,22 +80,14 @@ test('works without an existing opencode.json', async () => {
 	assert.ok(!fs.existsSync(p.config))
 })
 
-test('models are named by tier: agents and feature.js get the owner\'s tiers, and a tier change reaches registered projects', () => {
+test("models are named by tier: agents get the owner's tiers, and a tier change reaches them on apply", () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
 	const tiers = JSON.parse(fs.readFileSync(p.tiers, 'utf8'))
 	assert.match(fs.readFileSync(path.join(p.oc, 'agents', 'rules-keeper.md'), 'utf8'), new RegExp(`model: "${tiers.standard}"`))
-	const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-'))
-	const file = addWorkflow(p, repo)
-	const wf = fs.readFileSync(file, 'utf8')
-	assert.doesNotMatch(wf, /\{\{/)
-	assert.match(wf, /agent: 'planner', model: tier\('strong'\)/)
-	assert.doesNotMatch(wf.replace(/const TIERS = .*\n/, ''), /claude-agent\//, 'no model id outside the tier table')
 	fs.writeFileSync(p.tiers, JSON.stringify({ ...tiers, strong: 'acme/big#max' }))
 	apply(p, quiet)
-	assert.match(fs.readFileSync(file, 'utf8'), /"strong":"acme\/big#max"/)
-	fs.appendFileSync(file, '// mine\n')
-	assert.throws(() => addWorkflow(p, repo), /edited/)
+	assert.match(fs.readFileSync(path.join(p.oc, 'agents', 'planner.md'), 'utf8'), /model: "acme\/big#max"/)
 })
 
 test('a malformed tier is refused before anything is written', () => {
@@ -160,7 +153,6 @@ test('tiers: the planner is pinned to strong, helpers to cheap, and a tier the o
 	assert.match(agentFile(p, 'plan'), /model: "acme\/big"/)
 	assert.match(agentFile(p, 'web'), new RegExp(`model: "${tiers.cheap}"`))
 	assert.match(agentFile(p, 'explore'), new RegExp(`model: "${tiers.cheap}"`))
-	assert.equal(JSON.parse(read(p.pluginConfig)).reviewerModel, 'acme/mid')
 	const owners = new Set(Object.values(tiers))
 	for (const name of fs.readdirSync(path.join(p.oc, 'agents'))) for (const [, model] of read(path.join(p.oc, 'agents', name)).matchAll(/^model: "(.+)"$/gm)) assert.ok(owners.has(model), `${name} names ${model}, which is not in the owner's tiers`)
 })
@@ -189,11 +181,24 @@ test('the plugin and its settings are installed; apply then refresh change nothi
 	assert.equal(JSON.parse(read(p.manifest)).files[p.plugin].sha256, JSON.parse(before).files[p.plugin].sha256)
 })
 
-test("a role rule reaches that role's prompts and the reviewers' checklist in feature.js on refresh", () => {
+test("the plugin's settings name the installed project-checks tool and nothing of the removed workflow or model reviewer", () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
-	const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-'))
-	const wf = addWorkflow(p, repo)
+	const settings = JSON.parse(read(p.pluginConfig))
+	assert.equal(settings.projectChecks, path.join(p.kitHome, 'bin', 'project-checks.mjs'))
+	for (const gone of ['featureWorkflow', 'reviewerAgent', 'reviewerTier', 'reviewerModel']) assert.ok(!(gone in settings), `${gone} is gone`)
+	const plugin = plan(p).find((s) => s.target === p.plugin)
+	assert.doesNotMatch(plugin.what, /build trigger/)
+})
+
+test('{{PROJECT_CHECKS}} renders to the installed project-checks wrapper', () => {
+	const p = sandbox({ config: original })
+	assert.equal(renderText(p, 'run {{PROJECT_CHECKS}} gate --json', { tiers: {}, src: { ownerRules: [], lessons: [] } }), `run ${path.join(p.kitHome, 'bin', 'project-checks')} gate --json`)
+})
+
+test("a role rule reaches that role's prompts and the reviewer's checklist on refresh", () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
 	const now = new Date('2027-01-02T00:00:00Z')
 	let store = loadRules(p.rulesDir)
 	;({ store } = addRule(store, { text: 'Ask about money before anything else.', scope: 'global', role: 'planner', now }))
@@ -204,7 +209,6 @@ test("a role rule reaches that role's prompts and the reviewers' checklist in fe
 	assert.match(agentFile(p, 'plan'), /O\d+: Ask about money before anything else\./)
 	assert.doesNotMatch(agentFile(p, 'builder'), /Ask about money/)
 	assert.match(agentFile(p, 'reviewer'), /## Checklist[\s\S]*O\d+: Check every form has a label\./)
-	assert.match(read(wf), /"reviewer":\[\{"id":"O\d+","text":"Check every form has a label\."\}\]/)
 })
 
 test('OpenChamber: auto-approval of agent-started workflows is turned off, and uninstall puts it back', async () => {
@@ -237,6 +241,40 @@ test('verify reads what OpenCode resolves and fails when another agent can reach
 	assert.equal(await verify(p, { opencode: fake(null), log: (l) => lines.push(l) }), true, lines.join('\n'))
 	assert.equal(await verify(p, { opencode: fake('build'), log: () => {} }), false)
 })
+
+// An earlier kit wrote feature.js into registered projects and listed them in projects.json.
+function registerOldWorkflow(p, content = '// feature workflow the kit wrote\n') {
+	const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-'))
+	const file = path.join(repo, '.openchamber', 'workflows', 'feature.js')
+	fs.mkdirSync(path.dirname(file), { recursive: true })
+	fs.writeFileSync(file, content)
+	const list = fs.existsSync(p.oldProjects) ? JSON.parse(read(p.oldProjects)).projects : []
+	fs.writeFileSync(p.oldProjects, JSON.stringify({ projects: [...list, { root: repo, file, sha256: crypto.createHash('sha256').update(content).digest('hex') }] }))
+	return { repo, file }
+}
+
+for (const run of ['apply', 'refresh']) {
+	test(`${run} retires the feature workflow: an untouched feature.js is removed, an edited one kept, both reported, and projects.json removed`, () => {
+		const p = sandbox({ config: original })
+		apply(p, quiet)
+		const untouched = registerOldWorkflow(p)
+		const edited = registerOldWorkflow(p)
+		fs.appendFileSync(edited.file, '// owner edit\n')
+		const lines = []
+		;(run === 'apply' ? apply : refresh)(p, { ...quiet, log: (l) => lines.push(l) })
+		assert.ok(!fs.existsSync(untouched.file), 'the untouched feature.js is removed')
+		assert.ok(!fs.existsSync(path.join(untouched.repo, '.openchamber')), 'the folders the kit made are removed when empty')
+		assert.ok(fs.existsSync(untouched.repo), 'the project itself stays')
+		assert.match(read(edited.file), /owner edit/)
+		const out = lines.join('\n')
+		assert.match(out, new RegExp(`removed .*${untouched.file.replaceAll('.', '\\.')}`))
+		assert.match(out, new RegExp(`kept \\(edited\\) .*${edited.file.replaceAll('.', '\\.')}`))
+		assert.ok(!fs.existsSync(p.oldProjects), 'projects.json is removed')
+		const again = []
+		;(run === 'apply' ? apply : refresh)(p, { ...quiet, log: (l) => again.push(l) })
+		assert.doesNotMatch(again.join('\n'), /feature\.js/, 'nothing left to report the next time')
+	})
+}
 
 test('a file an earlier kit version wrote and this one no longer ships is removed; an edited one blocks apply and --force backs it up', () => {
 	const p = sandbox({ config: original })
