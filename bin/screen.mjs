@@ -14,12 +14,16 @@
 // the journey and is reported with a screenshot, never worked around.
 // Output: one JSON report on stdout: per shot the png path, HTTP status, visible text, console
 // errors and page errors, and whether the page scrolls sideways.
+// Every journey also leaves a receipt-*.json in --out, so a caller can prove a browser was used:
+//   screen receipts --out <dir> [--json]   exit 0 only with a completed run at both 1440 and 375
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import crypto from 'node:crypto'
 
 const HEIGHT = { 375: 812, 390: 844, 1440: 900 }
 const TEXT_LIMIT = 4000
+export const REQUIRED_WIDTHS = [1440, 375]
 
 export function loadPlaywright(cwd = process.cwd(), env = process.env) {
 	const bases = [path.join(cwd, 'package.json'), env.AGENT_KIT_PLAYWRIGHT_FROM, path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'package.json')].filter(Boolean)
@@ -59,7 +63,51 @@ function field(page, label) {
 	return page.getByLabel(label, { exact: false }).or(page.getByPlaceholder(label, { exact: false })).first()
 }
 
-export async function journey({ url, width, out, steps, pw = loadPlaywright(), timeoutMs = 10_000 }) {
+// The receipt of one journey: what ran, at which width, and whether it got to the end.
+export function writeReceipt(out, { url, width, steps, stoppedAt = null, shots = [], error = null }) {
+	fs.mkdirSync(out, { recursive: true })
+	const completed = !error && !stoppedAt
+	const receipt = {
+		width,
+		url,
+		stepsDone: stoppedAt ? stoppedAt.step : error ? 0 : steps.length,
+		stepsTotal: steps.length,
+		completed,
+		stoppedAt,
+		error,
+		screenshots: shots.map((s) => s.file),
+		at: new Date().toISOString(),
+	}
+	const file = path.join(out, `receipt-${width}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.json`)
+	fs.writeFileSync(file, `${JSON.stringify(receipt, null, 2)}\n`)
+	return file
+}
+
+export function checkReceipts(out) {
+	const receipts = fs.existsSync(out)
+		? fs
+				.readdirSync(out)
+				.filter((f) => /^receipt-.*\.json$/.test(f))
+				.sort()
+				.map((f) => ({ file: path.join(out, f), ...JSON.parse(fs.readFileSync(path.join(out, f), 'utf8')) }))
+		: []
+	const missing = REQUIRED_WIDTHS.filter((w) => !receipts.some((r) => r.width === w && r.completed))
+	return { ok: missing.length === 0, out, missing, receipts }
+}
+
+export async function journey({ url, width, out, steps, pw, timeoutMs = 10_000 }) {
+	let report
+	try {
+		report = await run({ url, width, out, steps, pw: pw ?? loadPlaywright(), timeoutMs })
+	} catch (err) {
+		writeReceipt(out, { url, width, steps, error: String(err.message).split('\n')[0] })
+		throw err
+	}
+	writeReceipt(out, { url, width, steps, stoppedAt: report.stoppedAt, shots: report.shots })
+	return report
+}
+
+async function run({ url, width, out, steps, pw, timeoutMs }) {
 	fs.mkdirSync(out, { recursive: true })
 	const browser = await pw.chromium.launch({ headless: true })
 	const report = { url, width, shots: [], stoppedAt: null }
@@ -118,11 +166,26 @@ export async function journey({ url, width, out, steps, pw = loadPlaywright(), t
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {
-	const a = {}
 	const argv = process.argv.slice(2)
+	if (argv[0] === 'receipts') {
+		const at = argv.indexOf('--out')
+		if (at < 0 || !argv[at + 1]) {
+			console.log('usage: screen receipts --out <dir> [--json]')
+			process.exit(2)
+		}
+		const r = checkReceipts(path.resolve(argv[at + 1]))
+		if (argv.includes('--json')) console.log(JSON.stringify(r))
+		else {
+			for (const x of r.receipts) console.log(`${x.width}px ${x.completed ? 'completed' : x.error ? `could not run: ${x.error}` : `stopped at step ${x.stoppedAt?.step}`} (${x.stepsDone}/${x.stepsTotal} steps) ${x.url} ${x.at}`)
+			for (const w of r.missing) console.log(`no completed browser run at ${w}`)
+			if (r.ok) console.log(`completed browser runs at ${REQUIRED_WIDTHS.join(' and ')}`)
+		}
+		process.exit(r.ok ? 0 : 1)
+	}
+	const a = {}
 	for (let i = 0; i < argv.length; i += 2) a[argv[i].replace(/^--/, '')] = argv[i + 1]
 	if (!a.url || !a.width || !a.out) {
-		console.log('usage: screen --url <start url> --width <1440|375> --out <dir> [--steps <file or JSON>]')
+		console.log('usage: screen --url <start url> --width <1440|375> --out <dir> [--steps <file or JSON>]\n       screen receipts --out <dir> [--json]')
 		process.exit(2)
 	}
 	journey({ url: a.url, width: Number(a.width), out: path.resolve(a.out), steps: parseSteps(a.steps) })
