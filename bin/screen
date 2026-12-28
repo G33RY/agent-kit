@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# screen: use a web app through the screen. Installed copy: ~/.config/opencode/agent-kit/bin/screen
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+if command -v mise >/dev/null 2>&1; then
+	exec mise exec node@26 -- node "$here/screen.mjs" "$@"
+elif [ -x "$HOME/.local/bin/mise" ]; then
+	exec "$HOME/.local/bin/mise" exec node@26 -- node "$here/screen.mjs" "$@"
+else
+	exec node "$here/screen.mjs" "$@"
+fi

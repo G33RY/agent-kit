@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Owner rules tool. Installed copy: ~/.config/opencode/agent-kit/bin/rules
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+if command -v mise >/dev/null 2>&1; then
+	exec mise exec node@26 -- node "$here/rules.mjs" "$@"
+elif [ -x "$HOME/.local/bin/mise" ]; then
+	exec "$HOME/.local/bin/mise" exec node@26 -- node "$here/rules.mjs" "$@"
+else
+	exec node "$here/rules.mjs" "$@"
+fi

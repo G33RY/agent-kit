@@ -1,0 +1,7 @@
+{
+	"$comment": "Model tiers: the kit names only these; set each to the model you want. strong: judgment (planner, builder, security review, research). standard: checklist work (risk and usability review, lessons, /learn, the reviewer before a push). light: running scripts and reporting exit codes. cheap: the smallest model, for helpers that only read (web, explore).",
+	"strong": "claude-agent/opus",
+	"standard": "claude-agent/sonnet#high",
+	"light": "claude-agent/sonnet#low",
+	"cheap": "claude-agent/haiku"
+}

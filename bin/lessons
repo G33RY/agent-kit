@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Candidate lessons tool. Installed copy: ~/.config/opencode/agent-kit/bin/lessons
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+if command -v mise >/dev/null 2>&1; then
+	exec mise exec node@26 -- node "$here/lessons.mjs" "$@"
+elif [ -x "$HOME/.local/bin/mise" ]; then
+	exec "$HOME/.local/bin/mise" exec node@26 -- node "$here/lessons.mjs" "$@"
+else
+	exec node "$here/lessons.mjs" "$@"
+fi
