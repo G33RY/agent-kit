@@ -11,7 +11,8 @@
 //     per turn), and stops a stuck loop by sending the agent to the owner
 //   - owner's words: a Plan chat's plan that misses an exact value from the owner's request is
 //     sent back once to add it
-//   - escalation gate: a "small fix" that grows past a threshold stops once for the owner's choice
+//   - escalation gate: a "small fix" without a settled plan that grows past a threshold stops once
+//     for the owner's choice
 // Dependency-free: node built-ins only. A hook's own failure never stops a prompt; the shell
 // guards fail closed.
 import { spawn } from 'node:child_process'
@@ -530,6 +531,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 	const log = (event, detail) => logger(config())(event, detail)
 	const searches = new Map() // sessionID -> consecutive search calls
 	const growth = new Map() // sessionID -> { files:Set, fired, lifted, reason }
+	const planned = new Map() // sessionID -> whether the chat holds a settled plan (false is asked again after a new message)
 	const doneGates = new Map() // sessionID -> the done gate's state, see doneState
 	const green = new Set() // tree keys known to pass project-checks gate
 	const wordsChecked = new Set() // `${sessionID}\n${planHash}` already checked for the owner's words
@@ -612,6 +614,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		try {
 			const { sessionID } = event
 			const text = event.prompt?.text ?? ''
+			if (planned.get(sessionID) === false) planned.delete(sessionID)
 			// The plugin's own messages are not the owner's: they start no new turn.
 			if (text.startsWith(KIT)) return
 			if (/\bkeep going\b/i.test(text) && growth.get(sessionID)?.fired) growth.get(sessionID).lifted = true
@@ -706,8 +709,22 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		throw new Error(`Push blocked: ${result.text}\nFix the cause, commit, and push again.`)
 	}
 
+	// Whether the chat holds a settled plan: then a big change is the planned feature, not a small fix.
+	async function holdsSettledPlan(sessionID) {
+		if (planned.has(sessionID)) return planned.get(sessionID)
+		try {
+			const settled = !findPlan(await messages(sessionID)).error
+			planned.set(sessionID, settled)
+			return settled
+		} catch (err) {
+			log('plan-lookup-error', { sessionID, error: err.message })
+			return false
+		}
+	}
+
 	async function escalationGate(event, command) {
 		const { sessionID, tool, input } = event
+		if (await holdsSettledPlan(sessionID)) return
 		const g = growth.get(sessionID) ?? { files: new Set(), fired: false, lifted: false, reason: '' }
 		growth.set(sessionID, g)
 		if (g.lifted) return

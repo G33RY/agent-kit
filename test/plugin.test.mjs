@@ -536,3 +536,28 @@ test('the first new dependency, migration or route stops a small fix; other agen
 	assert.match(await blocked(k.beforeTool({ tool: 'write', agent: 'build', sessionID: 'b3', input: { path: path.join(dir, 'src/routes/admin.js') } })), /a new route/)
 	for (let i = 0; i < 20; i++) assert.equal(await blocked(k.beforeTool({ ...edit(path.join(dir, `x${i}.js`)), agent: 'builder', sessionID: 'w1' })), null)
 })
+
+test('a Build chat that holds a settled plan builds it without the escalation stop; the answer is cached', async () => {
+	const dir = repo()
+	const planned = [{ type: 'user', text: 'Add a dark mode toggle' }, { type: 'assistant', text: PLAN }, { type: 'user', text: 'go ahead' }]
+	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } }, messages: planned } }
+	const { ctx, calls } = fakeCtx({ sessions })
+	const k = kit({ ctx })
+	for (let i = 1; i <= 13; i++) assert.equal(await blocked(k.beforeTool(edit(path.join(dir, `src/f${i}.js`)))), null, `file ${i}`)
+	assert.equal(await blocked(k.beforeTool({ tool: 'write', agent: 'build', sessionID: 'b1', input: { path: path.join(dir, 'db/migrations/002_add.sql') } })), null)
+	assert.equal(calls.contextCalls, 1, 'the messages are read once')
+})
+
+test('a plan with open questions is not settled: the escalation stop still applies; a later plan is seen after a new message', async () => {
+	const dir = repo()
+	const open = [{ type: 'user', text: 'Add it' }, { type: 'assistant', text: `${PLAN}\n## Open questions\n- Which colour? Options: grey, black. Recommended: grey.` }]
+	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } }, messages: open } }
+	const { ctx, calls } = fakeCtx({ sessions })
+	const k = kit({ ctx })
+	for (let i = 1; i < 12; i++) assert.equal(await blocked(k.beforeTool(edit(path.join(dir, `src/f${i}.js`)))), null)
+	assert.equal(calls.contextCalls, 1, 'a "no plan" answer is cached within the turn')
+	assert.match(await blocked(k.beforeTool(edit(path.join(dir, 'src/f12.js')))), /grown past a small fix/)
+	sessions.b1.messages = [...open, { type: 'user', text: 'grey' }, { type: 'assistant', text: PLAN }]
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'grey, go ahead' } })
+	assert.equal(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), null, 'the settled plan lifts the gate')
+})
