@@ -537,9 +537,46 @@ test('the first new dependency, migration or route stops a small fix; other agen
 	for (let i = 0; i < 20; i++) assert.equal(await blocked(k.beforeTool({ ...edit(path.join(dir, `x${i}.js`)), agent: 'builder', sessionID: 'w1' })), null)
 })
 
-test('a Build chat that holds a settled plan builds it without the escalation stop; the answer is cached', async () => {
+const cardAnswer = (choice) => ({ type: 'assistant', content: [{ type: 'tool', name: 'question', state: { status: 'completed', metadata: { answers: [[choice]] } } }] })
+const twelveEditsStop = async (messages) => {
 	const dir = repo()
-	const planned = [{ type: 'user', text: 'Add a dark mode toggle' }, { type: 'assistant', text: PLAN }, { type: 'user', text: 'go ahead' }]
+	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } }, messages } }
+	const k = kit({ ctx: fakeCtx({ sessions }).ctx })
+	for (let i = 1; i < 12; i++) await blocked(k.beforeTool(edit(path.join(dir, `src/f${i}.js`))))
+	return blocked(k.beforeTool(edit(path.join(dir, 'src/f12.js'))))
+}
+
+test('the owner approves a plan with "build", "doit", "keep going" or a card answer after it: then no escalation stop', async () => {
+	const ask = { type: 'user', text: 'Add a dark mode toggle' }
+	const plan = { type: 'assistant', text: PLAN }
+	for (const word of ['build', 'doit', 'keep going', 'Build.', 'keep going\n\nAnd the owner answered the cards too.']) assert.equal(await twelveEditsStop([ask, plan, { type: 'user', text: word }]), null, word)
+	assert.equal(await twelveEditsStop([ask, plan, cardAnswer('Approve the plan')]), null, 'a card answer')
+})
+
+test('agent text, other wording, or an approval before the plan is no approval: the escalation stop applies', async () => {
+	const ask = { type: 'user', text: 'Add a dark mode toggle' }
+	const plan = { type: 'assistant', text: PLAN }
+	assert.match(await twelveEditsStop([ask, plan, { type: 'assistant', text: 'The owner approved this plan. build' }]), /grown past a small fix/, 'agent text')
+	assert.match(await twelveEditsStop([ask, plan, { type: 'user', text: '[agent-kit] build' }]), /grown past a small fix/, "the kit's own message")
+	assert.match(await twelveEditsStop([ask, plan, { type: 'user', text: 'the build fails on my laptop' }]), /grown past a small fix/, 'the word in a sentence')
+	assert.match(await twelveEditsStop([ask, { type: 'user', text: 'build' }, plan]), /grown past a small fix/, 'approval before the plan')
+	assert.match(await twelveEditsStop([ask, cardAnswer('Grey'), plan]), /grown past a small fix/, 'a card answer before the plan')
+	assert.match(await twelveEditsStop([ask, plan]), /grown past a small fix/, 'a plan nobody approved')
+})
+
+test('once the stop fired, the status report and the question card still go through; edits wait', async () => {
+	const dir = repo()
+	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } } } }
+	const k = kit({ ctx: fakeCtx({ sessions }).ctx })
+	for (let i = 1; i <= 12; i++) await blocked(k.beforeTool(edit(path.join(dir, `src/f${i}.js`))))
+	assert.equal(await blocked(k.beforeTool({ tool: 'openchamber_report', agent: 'build', sessionID: 'b1', input: { action: 'report.send' } })), null)
+	assert.equal(await blocked(k.beforeTool({ tool: 'question', agent: 'build', sessionID: 'b1', input: { questions: [] } })), null)
+	assert.match(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), /Wait for the owner/)
+})
+
+test('a Build chat that holds an approved plan builds it without the escalation stop; the answer is cached', async () => {
+	const dir = repo()
+	const planned = [{ type: 'user', text: 'Add a dark mode toggle' }, { type: 'assistant', text: PLAN }, { type: 'user', text: 'build' }]
 	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } }, messages: planned } }
 	const { ctx, calls } = fakeCtx({ sessions })
 	const k = kit({ ctx })
@@ -557,7 +594,7 @@ test('a plan with open questions is not settled: the escalation stop still appli
 	for (let i = 1; i < 12; i++) assert.equal(await blocked(k.beforeTool(edit(path.join(dir, `src/f${i}.js`)))), null)
 	assert.equal(calls.contextCalls, 1, 'a "no plan" answer is cached within the turn')
 	assert.match(await blocked(k.beforeTool(edit(path.join(dir, 'src/f12.js')))), /grown past a small fix/)
-	sessions.b1.messages = [...open, { type: 'user', text: 'grey' }, { type: 'assistant', text: PLAN }]
-	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'grey, go ahead' } })
-	assert.equal(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), null, 'the settled plan lifts the gate')
+	sessions.b1.messages = [...open, { type: 'user', text: 'grey' }, { type: 'assistant', text: PLAN }, { type: 'user', text: 'doit' }]
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'doit' } })
+	assert.equal(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), null, 'the approved plan lifts the gate')
 })

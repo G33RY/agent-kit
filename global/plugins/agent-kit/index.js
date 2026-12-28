@@ -11,7 +11,7 @@
 //     per turn), and stops a stuck loop by sending the agent to the owner
 //   - owner's words: a Plan chat's plan that misses an exact value from the owner's request is
 //     sent back once to add it
-//   - escalation gate: a "small fix" without a settled plan that grows past a threshold stops once
+//   - escalation gate: a "small fix" that grows past a threshold stops once, unless the chat carries out a plan the owner approved; it never silences the status report
 //     for the owner's choice
 // Dependency-free: node built-ins only. A hook's own failure never stops a prompt; the shell
 // guards fail closed.
@@ -34,6 +34,8 @@ const OUTPUT_CAP = 400_000
 const QUOTE_LINES = 40
 // Every message the plugin itself adds to a chat starts with this, so it is never taken for the owner's.
 const KIT = '[agent-kit]'
+// Tools that tell the owner where the chat stands; no gate may silence them.
+const OWNER_STATUS_TOOLS = new Set(['openchamber_report', 'question'])
 const STUCK_REPEATS = 3
 
 // ---------------------------------------------------------------- configuration and log
@@ -192,16 +194,38 @@ function section(text, heading) {
 }
 
 // The latest plan and the owner's request, or the reason building can't start.
+const isPlanMessage = (m) => m?.type === 'assistant' && ['Need', 'Acceptance checks', 'Steps'].every((h) => new RegExp(`^## ${h}\\b`, 'm').test(messageText(m)))
+
 export function findPlan(messages) {
 	const list = Array.isArray(messages) ? messages : []
 	const goal = messageText(list.find((m) => m?.type === 'user')).trim()
-	const plan = [...list].reverse().find((m) => m?.type === 'assistant' && /^## Need\b/m.test(messageText(m)) && /^## Acceptance checks\b/m.test(messageText(m)) && /^## Steps\b/m.test(messageText(m)))
+	const plan = [...list].reverse().find(isPlanMessage)
 	if (!plan) return { error: 'there is no plan yet: the latest plan needs the headings "## Need", "## Acceptance checks" and "## Steps"' }
 	const text = messageText(plan).slice(messageText(plan).search(/^## Need\b/m)).trim()
 	const open = section(text, 'Open questions')
 	if (open && !/^(none|-?\s*none\.?|n\/a)$/i.test(open)) return { error: 'the plan still has open questions; answer them first' }
 	if (!goal) return { error: "the owner's request could not be found in this chat" }
 	return { goal, plan: text, hash: crypto.createHash('sha256').update(text).digest('hex') }
+}
+
+// ---------------------------------------------------------------- the owner's approval
+// The one place that decides the owner approved: their own message whose first line is "build",
+// or says "keep going" or "doit"; or their answer on a question card. Agent text never counts,
+// nor the kit's own messages.
+export function isOwnerApproval(text) {
+	const first = String(text ?? '').trim().split('\n')[0].toLowerCase()
+	if (first.startsWith(KIT.toLowerCase())) return false
+	const words = first.replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim()
+	return words === 'build' || /\b(keep going|doit)\b/.test(words)
+}
+const isCardAnswer = (m) => m?.type === 'assistant' && Array.isArray(m.content) && m.content.some((c) => c?.type === 'tool' && c.name === 'question' && c.state?.status === 'completed' && c.state?.metadata?.answers?.length > 0)
+
+// A settled plan the owner approved after it was written.
+export function approvedPlan(messages) {
+	const list = Array.isArray(messages) ? messages : []
+	if (findPlan(list).error) return false
+	const at = list.findLastIndex(isPlanMessage)
+	return list.slice(at + 1).some((m) => (m?.type === 'user' && isOwnerApproval(messageText(m))) || isCardAnswer(m))
 }
 
 const QUOTED = [/"([^"\n]+)"/g, /“([^”\n]+)”/g, /(?<!\w)'([^'\n]+)'(?!\w)/g, /(?<!\w)‘([^’\n]+)’(?!\w)/g, /`([^`\n]+)`/g]
@@ -531,7 +555,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 	const log = (event, detail) => logger(config())(event, detail)
 	const searches = new Map() // sessionID -> consecutive search calls
 	const growth = new Map() // sessionID -> { files:Set, fired, lifted, reason }
-	const planned = new Map() // sessionID -> whether the chat holds a settled plan (false is asked again after a new message)
+	const planned = new Map() // sessionID -> whether the chat carries out a plan the owner approved (false is asked again after a new message)
 	const doneGates = new Map() // sessionID -> the done gate's state, see doneState
 	const green = new Set() // tree keys known to pass project-checks gate
 	const wordsChecked = new Set() // `${sessionID}\n${planHash}` already checked for the owner's words
@@ -617,7 +641,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 			if (planned.get(sessionID) === false) planned.delete(sessionID)
 			// The plugin's own messages are not the owner's: they start no new turn.
 			if (text.startsWith(KIT)) return
-			if (/\bkeep going\b/i.test(text) && growth.get(sessionID)?.fired) growth.get(sessionID).lifted = true
+			if (isOwnerApproval(text) && growth.get(sessionID)?.fired) growth.get(sessionID).lifted = true
 			const gate = doneState(sessionID)
 			Object.assign(gate, { continued: false, stopped: false, turnKey: null })
 			const info = await sessionInfo(sessionID)
@@ -709,13 +733,14 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		throw new Error(`Push blocked: ${result.text}\nFix the cause, commit, and push again.`)
 	}
 
-	// Whether the chat holds a settled plan: then a big change is the planned feature, not a small fix.
-	async function holdsSettledPlan(sessionID) {
+	// Whether the chat carries out a plan the owner approved: then a big change is the planned
+	// feature, not a small fix.
+	async function holdsApprovedPlan(sessionID) {
 		if (planned.has(sessionID)) return planned.get(sessionID)
 		try {
-			const settled = !findPlan(await messages(sessionID)).error
-			planned.set(sessionID, settled)
-			return settled
+			const approved = approvedPlan(await messages(sessionID))
+			planned.set(sessionID, approved)
+			return approved
 		} catch (err) {
 			log('plan-lookup-error', { sessionID, error: err.message })
 			return false
@@ -724,7 +749,9 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 
 	async function escalationGate(event, command) {
 		const { sessionID, tool, input } = event
-		if (await holdsSettledPlan(sessionID)) return
+		// The owner must always hear that the chat waits for them.
+		if (OWNER_STATUS_TOOLS.has(tool)) return
+		if (await holdsApprovedPlan(sessionID)) return
 		const g = growth.get(sessionID) ?? { files: new Set(), fired: false, lifted: false, reason: '' }
 		growth.set(sessionID, g)
 		if (g.lifted) return
