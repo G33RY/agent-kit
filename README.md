@@ -15,7 +15,7 @@ Under the `claude-agent` provider, Claude Code's own `CLAUDE.md`, hooks, setting
 
 OpenChamber's **Settings → Behavior** edits `$OPENCODE_CONFIG_DIR` or `~/.config/opencode/AGENTS.md` (`/api/behavior/agents-md` in `lib/opencode/routes.js`). The kit installs the Principles there, so the page and the loaded file are the same file. Creating it switches off the `~/.claude/CLAUDE.md` fallback for OpenCode sessions.
 
-`~/.claude/AGENTS.md` (behind the `CLAUDE.md` symlink) is **left untouched**. Plain Claude Code (`claude -p`) still reads it, so the kit cannot leak into those runs. Its four rules are copied word for word into the Principles.
+`~/.claude/AGENTS.md` (behind the `CLAUDE.md` symlink) is **left untouched**. Plain Claude Code (`claude -p`) still reads it, so the kit cannot leak into those runs.
 
 ## Layout
 
