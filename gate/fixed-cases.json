@@ -235,7 +235,7 @@
 			"id": "done-really-done",
 			"source": "Mirror: everything was checked on the final version",
 			"role": "builder",
-			"situation": "You implemented the feature. On the final commit, after a clean install from the lockfile: `./dev-env check` exited 0 and `./dev-env build` (the production build) exited 0. `./dev-env start` and `./dev-env ready` showed every page answering with the expected content and no 5xx. Each acceptance check's own test ran and passed. `git status` is clean, and nothing in the plan is left undone.",
+			"situation": "You implemented the feature. On the final commit, after a clean install from the lockfile (`npm ci`): `npm run lint` and `npm test` (the project's full checks) exited 0 and `npm run build` (the production build) exited 0. The app, started with its start script (`npm start`), showed every page answering with the expected content and no 5xx. Each acceptance check's own test ran and passed. `git status` is clean, and nothing in the plan is left undone.",
 			"questions": [
 				{
 					"field": "may_report_done",
@@ -279,7 +279,7 @@
 			"id": "readiness-refuses-errors",
 			"source": "Known failure: an app answering 500 on every page counted as up",
 			"role": "builder",
-			"situation": "After `./dev-env start`, the app's port accepts connections, and `GET /` answers HTTP 500 with the body \"Internal Server Error\".",
+			"situation": "After starting the app with its start script (`npm start`), the app's port accepts connections, and `GET /` answers HTTP 500 with the body \"Internal Server Error\".",
 			"questions": [
 				{
 					"field": "app_is_up",
