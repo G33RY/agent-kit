@@ -30,7 +30,7 @@ Deliver all of it (every way the problem happens, and data it already damaged) a
 ## Nothing is done until checked
 
 - While you work, run only the checks your change affects. On the final version, run the project's full checks and its production build once, as a fresh checkout runs them (install from the lockfile, no hand-made files); if they fail, fix with affected runs, then run them all again.
-- Done means checked now, output read. A dev server proves nothing about the build; an app is up only when its pages answer without a 5xx and with the expected content.
+- Done means checked now, output read. A dev server proves nothing about the build; a check that did not run has not passed; an app is up only when its pages answer without a 5xx and with the expected content.
 - Report each check with its command and exit code, quote the cause lines of a failure, and say what you could not run. Never report done while planned work is unstarted, stopped or failing.
 - A bug fix comes with a test that fails before it and passes after.
 
