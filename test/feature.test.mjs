@@ -10,7 +10,7 @@ const AsyncFunction = (async () => {}).constructor
 
 const PLAN = '## Need\nA way back.\n\n## Acceptance checks\n1. **test**: the note page links "Back to all notes" to /.\n2. **browser**: at 1440 and 375, click it, land on the list; Back returns to the note.\n\n## Steps\n1. Add the link.\n'
 
-async function runFeature(answers) {
+async function runFeature(answers, extraArgs = {}) {
 	const body = TEMPLATE.replace('export const meta', 'const meta').replace('{{TIERS_JSON}}', JSON.stringify({ strong: 'p/s', standard: 'p/m', light: 'p/l', cheap: 'p/c' })).replace('{{CHECKLIST_JSON}}', '{}')
 	const prompts = {}
 	const agent = async (prompt, opts) => {
@@ -18,7 +18,7 @@ async function runFeature(answers) {
 		const key = Object.keys(answers).find((k) => opts.id.startsWith(k))
 		return key ? answers[key] : null
 	}
-	const args = { goal: 'Add a back link', plan: PLAN, base: 'main', branch: '', maxBuildRounds: 1, maxReviewRounds: 1, buildTier: 'strong', verifyTier: 'light', securityTier: 'strong', riskTier: 'standard', usabilityTier: 'standard', learnTier: 'standard' }
+	const args = { goal: 'Add a back link', plan: PLAN, base: 'main', branch: '', maxBuildRounds: 1, maxReviewRounds: 1, buildTier: 'strong', verifyTier: 'light', securityTier: 'strong', riskTier: 'standard', usabilityTier: 'standard', learnTier: 'standard', pr: false, ...extraArgs }
 	const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'ask', body)
 	const result = await run(args, agent, (fns) => Promise.all(fns.map((f) => f())), () => {}, () => {}, async () => null)
 	return { result, prompts }
@@ -50,4 +50,20 @@ test('when the checks never pass, the review does not run and the builder\'s unp
 	assert.equal(prompts['review-use-1'], undefined)
 	assert.equal(result.status, 'checks failing')
 	assert.deepEqual(result.unproven, BUILT.unproven)
+})
+
+test('with pr, the run ends by pushing the branch and opening a pull request against the base, and reports its address', async () => {
+	const { result, prompts } = await runFeature({ ...base, 'review-use-': clean(), 'pr': { pushed: true, pr_url: 'https://example.test/o/r/pull/7', error: '' } }, { pr: true })
+	assert.match(prompts.pr, /git push -u origin feature\/back/)
+	assert.match(prompts.pr, /gh pr create --base main --head feature\/back/)
+	assert.equal(result.pr_url, 'https://example.test/o/r/pull/7')
+})
+
+test('a pull request that could not be opened is reported with the reason; without pr no push is asked for', async () => {
+	const failed = await runFeature({ ...base, 'review-use-': clean(), 'pr': { pushed: false, pr_url: '', error: 'Push blocked: ./dev-env check and build failed' } }, { pr: true })
+	assert.equal(failed.result.pr_url, null)
+	assert.match(failed.result.pr_error, /Push blocked/)
+	const none = await runFeature({ ...base, 'review-use-': clean() })
+	assert.equal(none.prompts.pr, undefined)
+	assert.equal(none.result.pr_url, undefined)
 })

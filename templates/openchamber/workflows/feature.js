@@ -24,6 +24,7 @@ export const meta = {
 		riskTier: { type: 'string', enum: ['strong', 'standard', 'light', 'cheap'], default: 'standard', description: 'Checklist review' },
 		usabilityTier: { type: 'string', enum: ['strong', 'standard', 'light', 'cheap'], default: 'standard', description: 'First-time-user walk through the screen' },
 		learnTier: { type: 'string', enum: ['strong', 'standard', 'light', 'cheap'], default: 'standard' },
+		pr: { type: 'boolean', description: 'End by pushing the branch and opening a pull request against the base', default: false },
 	},
 }
 
@@ -95,6 +96,11 @@ const REVIEW = {
 		checklist: { type: 'array', items: { type: 'object', properties: { id: str, answer: { type: 'string', enum: ['pass', 'fail', 'n/a'] }, evidence: str }, required: ['id', 'answer', 'evidence'] } },
 	},
 	required: ['blocking', 'notes'],
+}
+const PR = {
+	type: 'object',
+	properties: { pushed: { type: 'boolean' }, pr_url: str, error: str },
+	required: ['pushed', 'pr_url', 'error'],
 }
 const DECIDE = {
 	type: 'object',
@@ -289,6 +295,17 @@ if (failures.length || decisions.some((d) => d.answer !== d.recommended)) {
 }
 
 const status = !verified ? 'checks failing' : reviewBlocking.length ? 'review blocking' : 'verified and reviewed'
+
+// ---- Pull request (only when asked for); the pre-push hook still gates the push ----
+let pullRequest = null
+if (args.pr && build?.branch) {
+	const r = await agent(
+		`${goalBlock}\nThe feature is built on branch \`${build.branch}\` in your working directory; the run ended with status "${status}". Do only this: run \`git push -u origin ${build.branch}\`, then \`gh pr create --base ${args.base} --head ${build.branch}\` with a short title and a body that says what changed and the status "${status}". Report pushed, the pull request's address as pr_url, and in error the lines that state why a step failed (empty when none). Never push to ${args.base}, never force-push, never skip hooks.`,
+		{ id: 'pr', agent: 'builder', model: tier('light'), schema: PR, label: 'Push and open the pull request', phase: 'Review' },
+	)
+	pullRequest = r?.pushed && r.pr_url?.trim() ? { pr_url: r.pr_url.trim(), pr_error: '' } : { pr_url: null, pr_error: r?.error?.trim() || 'the pull-request agent gave no answer' }
+}
+
 return {
 	status,
 	branch: build?.branch,
@@ -298,5 +315,6 @@ return {
 	unproven: reviewUnproven ?? build?.unproven ?? [],
 	open_blocking: reviewBlocking,
 	lessons,
+	...pullRequest,
 	cost: 'per-step tokens and cost: node <agent-kit>/tools/workflow-cost.mjs <runId>',
 }
