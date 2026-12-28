@@ -161,6 +161,18 @@ test('gate separates a failure already on the base from a new one, and never cou
 	assert.equal(byName(fixed.checks, 'test').status, 'failed')
 })
 
+test('on a branch whose only base is HEAD itself (main, no upstream), a failure counts as new, so the gate does not pass', async () => {
+	const dir = repo({ 'package.json': pkg({ lint: PASS, test: PASS }) })
+	commit(dir, { 'package.json': pkg({ lint: PASS, test: FAIL }) })
+	const guard = { loadGuard: async () => async () => ({ refused: [], ask_owner: [], notes: [] }) }
+	const g = await gate({ dir, env: testEnv(), deps: guard })
+	assert.deepEqual(g.new_failures, ['test'])
+	assert.deepEqual(g.already_failing_on_base, [])
+	assert.equal(g.base, null)
+	assert.equal(g.ok, false)
+	assert.match(g.summary, /no base commit before HEAD/)
+})
+
 test('missing checks are listed as not checked, never passed; a stub is not a check', async () => {
 	const dir = repo({ 'package.json': pkg({ test: PASS, lint: 'echo ok' }) })
 	const env = testEnv()

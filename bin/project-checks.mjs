@@ -494,7 +494,7 @@ function gateSummary(g, baseSha) {
 	if (g.new_failures.length) parts.push(`new failures: ${g.new_failures.join(', ')}`)
 	if (g.already_failing_on_base.length) parts.push(`already failing on the base commit (outside this task, not passed): ${g.already_failing_on_base.join(', ')}`)
 	if (g.not_checked.length) parts.push(`not checked (never counted as passed): ${g.not_checked.join(', ')}`)
-	if (!baseSha && g.new_failures.length) parts.push('no base commit found, so every failure counts as new')
+	if (!baseSha && g.new_failures.length) parts.push('no base commit before HEAD found, so every failure counts as new')
 	if (g.guard.refused.length) parts.push(`protected checks refused: ${g.guard.refused.length}`)
 	if (g.guard.ask_owner.length) parts.push(`ask the owner: ${g.guard.ask_owner.length}`)
 	if (!g.guard.ran) parts.push(`protected-checks guard not run: ${g.guard.error}`)
@@ -519,8 +519,11 @@ export async function gate({ dir = process.cwd(), base = null, env = process.env
 		}
 	}
 	const failing = failingNames(run)
-	const baseSha = resolveBase(top, head, base)
-	const onBase = !failing.length || !baseSha ? [] : baseSha === head ? failing : await baseFailures(top, baseSha, pstate, env)
+	// A base that is HEAD itself (on the default branch with no upstream) has nothing before the
+	// change to compare with: then no base is known, and every failure counts as new.
+	const resolved = resolveBase(top, head, base)
+	const baseSha = resolved === head ? null : resolved
+	const onBase = !failing.length || !baseSha ? [] : await baseFailures(top, baseSha, pstate, env)
 	const guard = await runGuard(top, baseSha, deps.loadGuard ?? loadGuard)
 	const checks = run.checks.map(({ name, command, status, exit, cause }) => ({ name, command, status, exit, cause }))
 	const result = {
