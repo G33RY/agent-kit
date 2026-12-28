@@ -3,12 +3,18 @@
 //     vulnerabilities is blocked with the reason
 //   - web guard: shell commands that reach an outside web address are refused (the web helper reads the web)
 //   - explore nudge: a long run of searches is stopped once and pointed at the explore helper
-//   - build trigger: "build" or /build in a Plan chat starts the feature workflow from the approved plan
-//   - push gate: git push / gh pr create run only after ./dev-env check and build pass and a
-//     cheaper-tier reviewer finds nothing blocking
-//   - done gate: a Build chat that changed files is checked before it goes idle (one continuation per turn)
-//   - escalation gate: a "small fix" that grows past a threshold stops once for the owner's choice
-// Dependency-free: node built-ins only. A hook's own failure never stops a prompt.
+//   - shell guards: force pushes, rm -rf of .git or outside the worktree, secret files, publishing,
+//     deploys to production and git config that runs commands are refused for every agent; agents
+//     that may not edit cannot change files through the shell either
+//   - push gate: git push / gh pr create run only after `project-checks gate` passes (no model call)
+//   - done gate: a Build chat that changed files is checked before it goes idle (one continuation
+//     per turn), and stops a stuck loop by sending the agent to the owner
+//   - owner's words: a Plan chat's plan that misses an exact value from the owner's request is
+//     sent back once to add it
+//   - escalation gate: a "small fix" without a settled plan that grows past a threshold stops once
+//     for the owner's choice
+// Dependency-free: node built-ins only. A hook's own failure never stops a prompt; the shell
+// guards fail closed.
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -16,11 +22,9 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const DEFAULTS = {
-	featureWorkflow: 'feature',
+	projectChecks: null,
 	exploreThreshold: 12,
 	escalationFiles: 12,
-	reviewerAgent: 'reviewer',
-	reviewerModel: null,
 	checkTimeoutMs: 900_000,
 	lookupTimeoutMs: 15_000,
 	logFile: null,
@@ -28,7 +32,9 @@ export const DEFAULTS = {
 const LOG_CAP = 2 * 1024 * 1024
 const OUTPUT_CAP = 400_000
 const QUOTE_LINES = 40
-const DONE_GATE = 'The done gate ran ./dev-env check and ./dev-env build'
+// Every message the plugin itself adds to a chat starts with this, so it is never taken for the owner's.
+const KIT = '[agent-kit]'
+const STUCK_REPEATS = 3
 
 // ---------------------------------------------------------------- configuration and log
 
@@ -41,19 +47,9 @@ export function loadConfig(env = process.env) {
 	try {
 		own = JSON.parse(fs.readFileSync(configPath(env), 'utf8'))
 	} catch {
-		// No settings file: the defaults below apply (the push reviewer is then off, and logged).
+		// No settings file: the defaults below apply (without projectChecks nothing is checked, and that is logged).
 	}
 	return { ...DEFAULTS, ...own }
-}
-
-// OpenChamber starts its OpenCode with the address of its agent tool; its origin is the server.
-export function openchamberUrl(config, env = process.env) {
-	if (config.openchamberUrl) return String(config.openchamberUrl).replace(/\/+$/, '')
-	try {
-		return env.OPENCHAMBER_AGENT_TOOL_URL ? new URL(env.OPENCHAMBER_AGENT_TOOL_URL).origin : null
-	} catch {
-		return null
-	}
 }
 
 function logger(config) {
@@ -73,15 +69,19 @@ function logger(config) {
 // ---------------------------------------------------------------- shell command parsing
 
 // The command's simple parts, split on ; & | and newlines outside quotes (quotes kept as written).
+// The & of a redirection (2>&1, >&2, &>file) is part of its command, not a separator.
 export function commandParts(command) {
 	const parts = []
 	let current = ''
 	let quote = null
-	for (const ch of String(command ?? '')) {
+	const text = String(command ?? '')
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]
+		const redirection = ch === '&' && (/[<>]$/.test(current) || text[i + 1] === '>')
 		if (quote) {
 			if (ch === quote) quote = null
 		} else if (ch === '"' || ch === "'") quote = ch
-		else if (ch === '\n' || ch === ';' || ch === '&' || ch === '|') {
+		else if (ch === '\n' || ch === ';' || ch === '|' || (ch === '&' && !redirection)) {
 			parts.push(current)
 			current = ''
 			continue
@@ -178,10 +178,9 @@ export function pushIntent(command) {
 	const pr = parts.some((p) => /^gh\s+pr\s+create\b/.test(p))
 	if (!push && !pr) return null
 	const skipsHooks = !!push && tokens(push).some((t) => t === '--no-verify' || t === '-n')
-	return { push: !!push, pr, skipsHooks }
+	const dir = push?.match(/^git\s+-C\s+(\S+)/)?.[1]?.replace(/^(['"])(.*)\1$/, '$2') ?? null
+	return { push: !!push, pr, skipsHooks, dir }
 }
-
-export const isBuildWord = (text) => String(text ?? '').trim() === 'build'
 
 // ---------------------------------------------------------------- plans in a Plan chat
 
@@ -205,6 +204,19 @@ export function findPlan(messages) {
 	return { goal, plan: text, hash: crypto.createHash('sha256').update(text).digest('hex') }
 }
 
+const QUOTED = [/"([^"\n]+)"/g, /“([^”\n]+)”/g, /(?<!\w)'([^'\n]+)'(?!\w)/g, /(?<!\w)‘([^’\n]+)’(?!\w)/g, /`([^`\n]+)`/g]
+const UNIT = 'px|pt|em|rem|vh|vw|ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|days?|weeks?|months?|years?|b|bytes?|kb|mb|gb|tb|kib|mib|gib|mm|cm|m|km|g|kg|fps|hz|dpi|chars?|characters?'
+const MEASURE = new RegExp(`(?<![\\w.])\\d+(?:[.,]\\d+)?(?:\\s?%|\\s?(?:${UNIT})\\b)`, 'gi')
+
+// The exact values in the owner's words, in the order written: text in "double quotes",
+// 'single quotes' or `backticks`, and numbers with a unit or %. An apostrophe (don't) is no quote.
+export function ownerValues(text) {
+	const found = []
+	for (const pattern of QUOTED) for (const m of String(text ?? '').matchAll(pattern)) found.push({ at: m.index, value: m[1].trim() })
+	for (const m of String(text ?? '').matchAll(MEASURE)) found.push({ at: m.index, value: m[0] })
+	return [...new Set(found.sort((a, b) => a.at - b.at).map((f) => f.value).filter(Boolean))]
+}
+
 // ---------------------------------------------------------------- the escalation gate's signals
 
 const MANIFESTS = /(^|\/)(package\.json|requirements[^/]*\.txt|pyproject\.toml|Pipfile|Gemfile|go\.mod|Cargo\.toml)$/
@@ -224,6 +236,220 @@ export function growthSignal(file, isNew) {
 	if (MANIFESTS.test(file)) return `a dependency change (${path.basename(file)})`
 	if (isNew && MIGRATION.test(file)) return `a new migration or schema file (${file})`
 	if (isNew && ROUTE.test(file)) return `a new route (${file})`
+	return null
+}
+
+// ---------------------------------------------------------------- shell guards
+
+// Agents that read and judge but may not change files.
+export const NO_EDIT_AGENTS = new Set(['planner', 'plan-reviewer', 'reviewer', 'usability-reviewer', 'designer', 'plan'])
+
+const MAX_NESTED = 50
+const WRAPPERS = new Set(['sudo', 'command', 'builtin', 'nohup', 'time', 'nice', 'exec'])
+const SHELLS = /^(ba|z|da|k)?sh$/
+const DEVICES = /^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/
+const RISKY_GIT_CONFIG = /^(core\.hookspath|core\.fsmonitor|core\.sshcommand|credential\..*helper|filter\..+)$/i
+const GIT_CONFIG_READS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l', 'get', 'list'])
+const GIT_CHANGES = new Set(['commit', 'checkout', 'switch', 'reset', 'stash', 'restore', 'merge', 'rebase', 'cherry-pick', 'apply', 'am'])
+
+// A file whose contents are secret: .env and .env.* (but not .example/.sample/.template), SSH keys,
+// *.pem, credentials.json, secrets.yml/.yaml.
+export function isSecretFile(file) {
+	const base = path.basename(String(file))
+	if (/^\.env(\..+)?$/.test(base)) return !/\.(example|sample|template)$/i.test(base)
+	return /^(id_rsa|id_ed25519|credentials\.json|secrets\.ya?ml)$/.test(base) || /\.pem$/i.test(base)
+}
+
+// The program and its arguments, past VAR=value assignments and wrappers (sudo, env, timeout, xargs).
+function programTokens(part) {
+	let t = tokens(part)
+	for (let round = 0; round < 10; round++) {
+		while (t.length && /^[A-Za-z_]\w*=/.test(t[0])) t = t.slice(1)
+		const name = path.basename(t[0] ?? '')
+		if (WRAPPERS.has(name)) t = t.slice(1)
+		else if (name === 'env') {
+			t = t.slice(1)
+			while (t[0]?.startsWith('-')) t = t.slice(1)
+		} else if (name === 'timeout') {
+			t = t.slice(1)
+			while (t[0]?.startsWith('-')) t = t.slice(1)
+			t = t.slice(1) // the duration
+		} else if (name === 'xargs') {
+			t = t.slice(1)
+			while (t[0]?.startsWith('-')) t = t.slice(/^-[nILPsdE]$/.test(t[0]) ? 2 : 1)
+		} else break
+	}
+	return t.length ? [path.basename(t[0]), ...t.slice(1)] : []
+}
+
+// Every simple command a shell line runs, also inside $(...), `...`, sh -c "..." and eval.
+export function shellSegments(command) {
+	const segments = []
+	const queue = [String(command ?? '')]
+	for (let n = 0; queue.length; n++) {
+		if (n >= MAX_NESTED) throw new Error('the command nests too many commands to check')
+		const text = queue.shift()
+		for (const m of text.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) queue.push(m[1] ?? m[2])
+		for (const part of commandParts(text)) {
+			segments.push(part)
+			const t = programTokens(part)
+			const c = t.findIndex((x, i) => i > 0 && /^-\w*c$/.test(x))
+			if (SHELLS.test(t[0] ?? '') && c > 0 && t[c + 1]) queue.push(t[c + 1])
+			if (t[0] === 'eval') queue.push(t.slice(1).join(' '))
+		}
+	}
+	return segments
+}
+
+// Files a simple command writes with > or >> (not 2>&1, >&2 or /dev/null).
+export function redirectTargets(part) {
+	const targets = []
+	let quote = null
+	for (let i = 0; i < part.length; i++) {
+		const ch = part[i]
+		if (quote) {
+			if (ch === quote) quote = null
+			continue
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch
+			continue
+		}
+		if (ch !== '>' || part[i - 1] === '<') continue
+		let j = i + 1
+		if (part[j] === '>' || part[j] === '|') j++
+		while (part[j] === ' ') j++
+		if (part[j] === '&' && /[\d-]/.test(part[j + 1] ?? '')) continue
+		if (part[j] === '&') j++
+		if (part[j] === '(') continue
+		const word = part.slice(j).match(/^("[^"]*"|'[^']*'|[^\s;|&<>]+)/)?.[1]
+		i = j
+		if (!word) continue
+		const target = word.replace(/^(['"])(.*)\1$/, '$2')
+		if (!DEVICES.test(target)) targets.push(target)
+	}
+	return targets
+}
+
+const expandHome = (p) => (p === '~' ? os.homedir() : p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p)
+const isInside = (target, root) => target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
+
+function realRoots(root) {
+	const roots = [path.resolve(root)]
+	try {
+		roots.push(fs.realpathSync(root))
+	} catch {
+		// The worktree may not exist on this machine (a remote location): the lexical path stands alone.
+	}
+	return roots
+}
+
+function gitParts(t) {
+	const configs = []
+	let dir = null
+	let i = 1
+	while (i < t.length && t[i].startsWith('-')) {
+		const x = t[i]
+		if (x === '-C') dir = t[i + 1] ?? null
+		if (x === '-c') configs.push(t[i + 1] ?? '')
+		if (x === '--config-env') configs.push(t[i + 1] ?? '')
+		if (x.startsWith('--config-env=')) configs.push(x.slice('--config-env='.length))
+		i += ['-C', '-c', '--config-env', '--git-dir', '--work-tree', '--namespace', '--exec-path'].includes(x) ? 2 : 1
+	}
+	return { dir, configs: configs.map((c) => c.split('=')[0]), sub: t[i], args: t.slice(i + 1) }
+}
+
+const refuse = (what, instead) => `${what}. Instead, ${instead}`
+const ASK = 'ask the owner'
+
+// Why agent-kit refuses this shell command for any agent, or null. `root` is the session's worktree
+// (null when unknown) and `cwd` the directory the command starts in.
+export function shellGuard(command, { root, cwd }) {
+	const roots = root ? realRoots(root) : []
+	let here = cwd ?? root ?? null
+	const where = (p) => {
+		if (/[$`{]/.test(p) || /^~[^/]/.test(p)) return null
+		const expanded = expandHome(p)
+		if (path.isAbsolute(expanded)) return path.resolve(expanded)
+		return here ? path.resolve(here, expanded) : null
+	}
+	const insideWorktree = (abs) => roots.some((r) => isInside(abs, r))
+	for (const part of shellSegments(command)) {
+		const t = programTokens(part)
+		const program = t[0] ?? ''
+		if (program === 'cd') {
+			here = t[1] ? where(t[1]) : os.homedir()
+			continue
+		}
+
+		// Secret files: read or written by any program; echo and printf only through a redirection.
+		const sources = program === 'echo' || program === 'printf' ? [] : t.slice(1).flatMap((x) => x.split('='))
+		let named = [...sources, ...redirectTargets(part)]
+		if (program === 'cp') {
+			const files = t.slice(1).filter((x) => !x.startsWith('-'))
+			const dest = files.at(-1)
+			if (dest && /^\.env/.test(path.basename(dest)) && files.slice(0, -1).every((f) => !isSecretFile(f))) named = named.filter((x) => x !== dest)
+		}
+		const secret = named.find(isSecretFile)
+		if (secret) return refuse(`Reading or writing ${secret} is refused: it is a secret file`, `use its .example template, or ${ASK} for the value you need`)
+
+		if (program === 'rm') {
+			const flags = t.slice(1).filter((x) => /^-[A-Za-z]+$/.test(x) || /^--(recursive|force)$/.test(x))
+			const recursive = flags.some((x) => /^-[A-Za-z]*[rR]/.test(x) || x === '--recursive')
+			const force = flags.some((x) => /^-[A-Za-z]*f/.test(x) || x === '--force')
+			if (recursive && force) {
+				for (const target of t.slice(1).filter((x) => !x.startsWith('-'))) {
+					const abs = where(target)
+					if (!abs || !roots.length) return refuse(`rm -rf ${target} is refused: agent-kit cannot tell where it points (a variable, a brace, or an unknown worktree)`, `write the path out inside this worktree, or ${ASK}`)
+					const segments = abs.split(path.sep)
+					if (segments.includes('.git') || roots.some((r) => abs === r) || segments.some((s) => s.startsWith('.') && /[*?[]/.test(s))) return refuse(`rm -rf ${target} is refused: it would delete .git, the repository's history`, `delete only the files you mean, or ${ASK}`)
+					if (!insideWorktree(abs)) return refuse(`rm -rf ${target} is refused: it is outside this session's worktree (${root})`, `delete only inside the worktree, or ${ASK}`)
+				}
+			}
+		}
+
+		if (['npm', 'pnpm', 'yarn'].includes(program) && (t[1] === 'publish' || (t[1] === 'npm' && t[2] === 'publish'))) return refuse(`${program} publish is refused: publishing a package is the owner's call`, ASK)
+		if (program === 'gh' && t[1] === 'release' && t[2] === 'create') return refuse('gh release create is refused: publishing a release is the owner\'s call', ASK)
+		if (/deploy/i.test(part) && /(^|[^a-z])prod(uction)?([^a-z]|$)/i.test(part)) return refuse('A deploy to production is refused: it is the owner\'s call', `deploy to a test environment, or ${ASK}`)
+
+		if (program === 'git') {
+			const g = gitParts(t)
+			const risky = g.configs.find((key) => RISKY_GIT_CONFIG.test(key))
+			if (risky) return refuse(`git -c ${risky} is refused: that setting can run commands or skip hooks`, `run git without it, or ${ASK}`)
+			if (g.sub === 'config' && !g.args.some((x) => GIT_CONFIG_READS.has(x))) {
+				const key = g.args.filter((x) => !x.startsWith('-')).find((x) => x !== 'set' && x !== 'unset')
+				if (key && RISKY_GIT_CONFIG.test(key)) return refuse(`git config ${key} is refused: that setting can run commands or skip hooks`, ASK)
+			}
+			if (g.sub === 'push') {
+				if (g.args.some((x) => x === '--force' || x === '--force-with-lease' || x.startsWith('--force-with-lease=') || /^-[A-Za-z]*f[A-Za-z]*$/.test(x) || x.startsWith('+'))) return refuse('A force push is refused: it rewrites history others may have', `add a new commit on top and push normally, or ${ASK}`)
+				if (g.args.includes('--tags')) return refuse('git push --tags is refused: publishing tags is the owner\'s call', `push the branch without --tags, or ${ASK}`)
+			}
+			if (g.sub === 'reset' && g.args.includes('--hard')) {
+				const abs = g.dir ? where(g.dir) : here
+				if (!abs || !roots.length || !insideWorktree(abs)) return refuse(`git reset --hard is refused outside this session's worktree${root ? ` (${root})` : ''}`, `run it only inside the worktree, or ${ASK}`)
+			}
+		}
+	}
+	return null
+}
+
+// Why an agent that may not edit cannot run this shell command, or null.
+export function writeGuard(command, agent) {
+	if (!NO_EDIT_AGENTS.has(agent)) return null
+	const refused = (what) => `The ${agent} agent may not change files: ${what} is refused. Instead, report what should change, and let the Build agent make it.`
+	for (const part of shellSegments(command)) {
+		const t = programTokens(part)
+		const program = t[0] ?? ''
+		if (program === 'rm' || program === 'mv') return refused(program)
+		if (program === 'sed' && t.slice(1).some((x) => /^-[A-Za-z]*i/.test(x) || x.startsWith('--in-place'))) return refused('sed -i')
+		const written = redirectTargets(part)
+		if (written.length) return refused(`writing ${written[0]} with a redirection`)
+		if (program === 'tee' && t.slice(1).some((x) => !x.startsWith('-') && !DEVICES.test(x))) return refused('tee to a file')
+		if (program === 'git') {
+			const { sub } = gitParts(t)
+			if (GIT_CHANGES.has(sub)) return refused(`git ${sub}`)
+		}
+	}
 	return null
 }
 
@@ -260,6 +486,43 @@ export function runCommand(command, { cwd, timeoutMs }) {
 }
 
 const lastLines = (text, n = QUOTE_LINES) => String(text).trimEnd().split('\n').slice(-n).join('\n')
+const indent = (text) => String(text).split('\n').map((l) => `    ${l}`).join('\n')
+const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+const shortHash = (text) => crypto.createHash('sha256').update(String(text)).digest('hex').slice(0, 16)
+
+// ---------------------------------------------------------------- project-checks answers
+
+// The one JSON object `project-checks gate --json` prints, or null. Other output (stderr) may come
+// before it, so a line that starts with { is tried as well.
+export function parseGateReport(output) {
+	const text = String(output ?? '').trim()
+	for (const start of new Set([0, text.search(/^\{/m), text.lastIndexOf('\n{') + 1])) {
+		if (start < 0) continue
+		try {
+			const value = JSON.parse(text.slice(start))
+			if (value && typeof value === 'object' && !Array.isArray(value)) return value
+		} catch {
+			// Not the JSON object from this start; the next start is tried.
+		}
+	}
+	return null
+}
+
+const describeItem = (item) => (typeof item === 'string' ? item : [item?.file && `${item.file}${item?.line ? `:${item.line}` : ''}`, item?.what ?? item?.reason].filter(Boolean).join(': ') || JSON.stringify(item))
+
+// What failed in a gate report, quoting the cause lines of each new failure and each refusal.
+export function describeGateFailure(report, exit) {
+	const checks = Array.isArray(report.checks) ? report.checks : []
+	const lines = []
+	for (const name of report.new_failures ?? []) {
+		const check = checks.find((c) => c?.name === name)
+		lines.push(`- ${name}${check?.command ? ` (\`${check.command}\`)` : ''} failed${check?.exit != null ? ` with exit ${check.exit}` : ''}${check?.cause ? `:\n${indent(lastLines(check.cause))}` : ''}`)
+	}
+	for (const item of report.guard?.refused ?? []) lines.push(`- refused: ${describeItem(item)}`)
+	for (const item of report.guard?.ask_owner ?? []) lines.push(`- ask the owner about: ${describeItem(item)}`)
+	if (!lines.length) lines.push(`- ${report.summary || `project-checks reported a failure (exit ${exit}) without naming a check`}`)
+	return lines.join('\n')
+}
 
 // ---------------------------------------------------------------- the plugin
 
@@ -268,9 +531,10 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 	const log = (event, detail) => logger(config())(event, detail)
 	const searches = new Map() // sessionID -> consecutive search calls
 	const growth = new Map() // sessionID -> { files:Set, fired, lifted, reason }
-	const turns = new Map() // sessionID -> { continued }
-	const green = new Set() // `${dir}\n${head}\n${clean}` known to pass the checks (and the review)
-	const builds = new Map() // `${sessionID}\n${planHash}` -> runId
+	const planned = new Map() // sessionID -> whether the chat holds a settled plan (false is asked again after a new message)
+	const doneGates = new Map() // sessionID -> the done gate's state, see doneState
+	const green = new Set() // tree keys known to pass project-checks gate
+	const wordsChecked = new Set() // `${sessionID}\n${planHash}` already checked for the owner's words
 
 	const unwrap = (r) => r?.data ?? r
 	async function sessionInfo(sessionID) {
@@ -280,6 +544,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		const r = unwrap(await ctx.session.context({ sessionID }))
 		return Array.isArray(r) ? r : (r?.messages ?? [])
 	}
+	const say = (sessionID, text) => ctx.session.synthetic({ sessionID, text: `${KIT} ${text}` })
 
 	// ---- package check
 	async function lookup(url, init = {}) {
@@ -314,109 +579,52 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		}
 	}
 
-	// ---- checks and the push reviewer
+	// ---- project-checks gate
 	async function treeKey(dir) {
 		const head = await run('git rev-parse HEAD', { cwd: dir, timeoutMs: 15_000 })
 		const status = await run('git status --porcelain', { cwd: dir, timeoutMs: 15_000 })
 		if (head.code !== 0) return null
 		return `${dir}\n${head.output.trim()}\n${status.output.trim() === '' ? 'clean' : crypto.createHash('sha256').update(status.output).digest('hex')}`
 	}
-	async function runChecks(dir) {
-		const r = await run('./dev-env check && ./dev-env build', { cwd: dir, timeoutMs: config().checkTimeoutMs })
-		if (r.code === 0) return null
-		return r.timedOut ? `./dev-env check and build did not finish within ${config().checkTimeoutMs / 60_000} minutes` : `./dev-env check and build failed (exit ${r.code}):\n${lastLines(r.output)}`
-	}
-	const modelRef = (ref) => {
-		const m = String(ref).match(/^([^/]+)\/([^#]+)(?:#(.+))?$/)
-		return m ? { providerID: m[1], id: m[2], ...(m[3] ? { variant: m[3] } : {}) } : null
-	}
-	async function reviewBeforePush(dir) {
-		const cfg = config()
-		const model = cfg.reviewerModel && modelRef(cfg.reviewerModel)
-		if (!model) {
-			log('push-review-skipped', { dir, reason: 'no reviewerModel in plugin.json' })
-			return null
-		}
-		const created = unwrap(await ctx.session.create({ title: 'agent-kit review before push', agent: cfg.reviewerAgent, model, location: { directory: dir } }))
-		const sessionID = created?.id
-		if (!sessionID) return 'the review before the push could not start a session'
-		await ctx.session.prompt({
-			sessionID,
-			text: 'Review the change about to be pushed: `git diff $(git merge-base HEAD @{upstream} 2>/dev/null || git merge-base HEAD origin/HEAD)...HEAD` in your working directory, against what the commit messages and any plan in the repository say it is for. Blocking means a real defect: wrong behaviour, a security or privacy hole, a test that does not test the change. Answer with ONLY one JSON object: {"blocking":[{"file":"","issue":"","evidence":""}],"notes":[]}',
-		})
-		let timer
-		try {
-			await Promise.race([ctx.session.wait({ sessionID }), new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`timed out after ${cfg.checkTimeoutMs / 60_000} minutes`)), cfg.checkTimeoutMs)))])
-		} finally {
-			clearTimeout(timer)
-		}
-		const reply = [...(await messages(sessionID))].reverse().find((m) => m?.type === 'assistant')
-		const text = messageText(reply)
-		let verdict = null
-		try {
-			verdict = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
-		} catch {
-			return `the review before the push gave no usable answer (session ${sessionID})`
-		}
-		const blocking = Array.isArray(verdict?.blocking) ? verdict.blocking : null
-		if (!blocking) return `the review before the push gave no usable answer (session ${sessionID})`
-		if (!blocking.length) return null
-		return `the review before the push found blocking problems (session ${sessionID}):\n${blocking.map((b) => `- ${b.file ?? '-'}: ${b.issue ?? ''} (${b.evidence ?? 'no evidence'})`).join('\n')}`
-	}
 
-	// ---- the build trigger
-	async function startBuild(sessionID) {
-		const info = await sessionInfo(sessionID)
-		if (info?.agent !== 'plan') return { error: 'building starts from a Plan chat (this chat uses another agent)' }
-		const base = openchamberUrl(config(), env)
-		if (!base) return { error: 'this chat is not running under OpenChamber, so the feature workflow cannot start here' }
-		const found = findPlan(await messages(sessionID))
-		if (found.error) return found
-		const key = `build/${sessionID}/${found.hash}`
-		const stored = builds.get(key) ?? (await Promise.resolve(ctx.storage?.get?.(key)).catch(() => null))
-		if (typeof stored === 'string' && stored) return { runId: stored, again: true }
-		const res = await fetchImpl(`${base}/api/openchamber/workflows/start`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ directory: info.location?.directory, name: config().featureWorkflow, sessionId: sessionID, args: { goal: found.goal, plan: found.plan } }),
-			signal: AbortSignal.timeout(20_000),
-		})
-		const body = await res.text()
-		if (!res.ok) return { error: `OpenChamber refused to start the workflow (HTTP ${res.status}: ${body.slice(0, 300)})` }
-		const runId = JSON.parse(body).runId
-		builds.set(key, runId)
-		await Promise.resolve(ctx.storage?.set?.(key, runId)).catch((err) => log('build-storage-error', { error: err.message }))
-		log('build-started', { sessionID, runId })
-		return { runId }
+	// Runs `project-checks gate` on dir. verdict: 'passed', 'unchecked' (nothing could be checked:
+	// never a pass) or 'failed' with the text to quote and a signature of what failed.
+	async function projectGate(dir) {
+		const cfg = config()
+		if (!cfg.projectChecks) {
+			log('project-checks-missing', { dir })
+			return { verdict: 'unchecked', reason: 'the projectChecks setting is missing from plugin.json' }
+		}
+		const r = await run(`node ${shellQuote(cfg.projectChecks)} gate --json --dir ${shellQuote(dir)}`, { cwd: dir, timeoutMs: cfg.checkTimeoutMs })
+		const report = r.timedOut ? null : parseGateReport(r.output)
+		if (r.code === 2 && /no project scripts/i.test(report ? `${report.summary ?? ''} ${report.error ?? ''}` : r.output)) return { verdict: 'unchecked', reason: 'the project has no project scripts for project-checks to run' }
+		if (report && r.code === 0 && report.ok === true) return { verdict: 'passed', report }
+		let text
+		if (r.timedOut) text = `project-checks gate did not finish within ${cfg.checkTimeoutMs / 60_000} minutes`
+		else if (!report) text = `project-checks gave no usable answer (exit ${r.code}):\n${indent(lastLines(r.output))}`
+		else if (r.code === 2) text = `project-checks could not run the checks (exit 2): ${report.summary || report.error || 'no reason given'}`
+		else text = `the project's checks failed on a clean checkout of HEAD:\n${describeGateFailure(report, r.code)}`
+		const named = report && r.code !== 2 ? [...(report.new_failures ?? []), ...(report.guard?.refused ?? []).map((x) => `refused ${describeItem(x)}`)] : []
+		const names = named.length ? [...new Set(named)].sort() : ['project-checks']
+		return { verdict: 'failed', report, text, names, sig: `${names.join(',')}#${shortHash(text)}` }
 	}
-	const buildReply = (r) =>
-		r.error ? `Building could not start: ${r.error}. Tell the owner this in one line, and do nothing else.` : r.again ? `The owner said build. The feature workflow for this plan is already running as ${r.runId}; tell the owner that in one line, and do nothing else.` : `The owner said build. The feature workflow started as ${r.runId}. Reply with one short line confirming that building has started, and do nothing else.`
 
 	// ---- hooks
 	async function onPrompt(event) {
 		try {
 			const { sessionID } = event
 			const text = event.prompt?.text ?? ''
-			// The done gate's own continuation must not reset its one-extra-turn limit.
-			if (!text.startsWith(DONE_GATE)) turns.set(sessionID, { continued: false })
+			if (planned.get(sessionID) === false) planned.delete(sessionID)
+			// The plugin's own messages are not the owner's: they start no new turn.
+			if (text.startsWith(KIT)) return
 			if (/\bkeep going\b/i.test(text) && growth.get(sessionID)?.fired) growth.get(sessionID).lifted = true
-			if (isBuildWord(text)) {
-				const info = await sessionInfo(sessionID)
-				if (info?.agent === 'plan') event.prompt.text = buildReply(await startBuild(sessionID))
-			}
+			const gate = doneState(sessionID)
+			Object.assign(gate, { continued: false, stopped: false, turnKey: null })
+			const info = await sessionInfo(sessionID)
+			if (info?.agent === 'build' && !info.parentID && info.location?.directory) gate.turnKey = await treeKey(info.location.directory)
 		} catch (err) {
 			log('prompt-hook-error', { error: err.message })
 		}
-	}
-
-	async function onBuildCommand({ sessionID }) {
-		let reply
-		try {
-			reply = buildReply(await startBuild(sessionID))
-		} catch (err) {
-			reply = buildReply({ error: `agent-kit failed: ${err.message}` })
-		}
-		await ctx.session.prompt({ sessionID, text: reply })
 	}
 
 	async function beforeTool(event) {
@@ -437,6 +645,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		}
 
 		if (command) {
+			await shellGuards(event, command)
 			const hosts = externalHosts(command)
 			if (hosts.length) throw new Error(`Outside web addresses go through the \`web\` helper: ask the web subagent for what you need from ${hosts.join(', ')}. Local addresses are fine.`)
 			const installs = parseInstalls(command)
@@ -454,6 +663,24 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		if (agent === 'build') await escalationGate(event, command)
 	}
 
+	// Fail closed: a command the guards cannot judge is refused.
+	async function shellGuards(event, command) {
+		let reason
+		try {
+			const info = await sessionInfo(event.sessionID).catch((err) => log('session-lookup-error', { error: err.message }))
+			const root = info?.location?.directory || ctx.location?.directory || null
+			const workdir = event.input?.workdir
+			const cwd = !workdir ? root : path.isAbsolute(workdir) ? workdir : root ? path.resolve(root, workdir) : null
+			reason = shellGuard(command, { root, cwd }) ?? writeGuard(command, event.agent)
+		} catch (err) {
+			reason = `agent-kit's shell guard could not check this command (${err.message}), so it is refused. Instead, split it into simple commands, or ask the owner.`
+		}
+		if (reason) {
+			log('shell-refused', { sessionID: event.sessionID, agent: event.agent })
+			throw new Error(reason)
+		}
+	}
+
 	// The directory a tool call works in: its workdir, else the session's, else the plugin's.
 	async function sessionDir(event) {
 		if (event.input?.workdir) return event.input.workdir
@@ -463,25 +690,41 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 
 	async function pushGate(event, push) {
 		if (push.skipsHooks) throw new Error('Pushing with --no-verify is blocked: the checks must run. Push without it.')
-		const dir = await sessionDir(event)
-		if (!dir || !fs.existsSync(path.join(dir, 'dev-env'))) return
+		const base = await sessionDir(event)
+		if (!base) throw new Error('Push blocked: agent-kit could not find the directory this push runs in, so nothing could be checked. Run the push with a workdir.')
+		const dir = push.dir ? path.resolve(base, push.dir) : base
 		const key = await treeKey(dir)
 		if (key && green.has(key)) return
-		const failed = await runChecks(dir)
-		if (failed) {
-			log('push-blocked', { dir, reason: 'checks' })
-			throw new Error(`Push blocked: ${failed}\nFix the cause, commit, and push again.`)
+		const result = await projectGate(dir)
+		if (result.verdict === 'passed') {
+			if (key) green.add(key)
+			return
 		}
-		const blocking = await reviewBeforePush(dir).catch((err) => `the review before the push failed: ${err.message}`)
-		if (blocking) {
-			log('push-blocked', { dir, reason: 'review' })
-			throw new Error(`Push blocked: ${blocking}\nFix these, commit, and push again.`)
+		if (result.verdict === 'unchecked') {
+			log('push-unchecked', { dir, reason: result.reason })
+			await say(event.sessionID, `Nothing was checked before this push: ${result.reason}.`).catch((err) => log('push-note-error', { error: err.message }))
+			return
 		}
-		if (key) green.add(key)
+		log('push-blocked', { dir })
+		throw new Error(`Push blocked: ${result.text}\nFix the cause, commit, and push again.`)
+	}
+
+	// Whether the chat holds a settled plan: then a big change is the planned feature, not a small fix.
+	async function holdsSettledPlan(sessionID) {
+		if (planned.has(sessionID)) return planned.get(sessionID)
+		try {
+			const settled = !findPlan(await messages(sessionID)).error
+			planned.set(sessionID, settled)
+			return settled
+		} catch (err) {
+			log('plan-lookup-error', { sessionID, error: err.message })
+			return false
+		}
 	}
 
 	async function escalationGate(event, command) {
 		const { sessionID, tool, input } = event
+		if (await holdsSettledPlan(sessionID)) return
 		const g = growth.get(sessionID) ?? { files: new Set(), fired: false, lifted: false, reason: '' }
 		growth.set(sessionID, g)
 		if (g.lifted) return
@@ -505,32 +748,102 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		throw new Error(`This has grown past a small fix (${g.reason}). Tell the owner in one line and ask: switch to the Plan agent for a planned feature, or say "keep going".`)
 	}
 
+	// ---- the done gate
+	// turnKey: the tree when the owner's message came; continued: the one extra turn is used;
+	// stopped: the stuck-loop message went out; failedKey: the tree of the last failure;
+	// failures: signatures since the last pass; baseNoted: base failures already reported.
+	function doneState(sessionID) {
+		if (!doneGates.has(sessionID)) doneGates.set(sessionID, { turnKey: null, continued: false, stopped: false, failedKey: null, failures: [], baseNoted: new Set() })
+		return doneGates.get(sessionID)
+	}
+
+	function stuckReason(failures) {
+		const last = failures.at(-1)
+		const recent = failures.slice(-STUCK_REPEATS)
+		if (recent.length === STUCK_REPEATS && recent.every((f) => f.sig === last.sig)) return `the same checks failed the same way ${STUCK_REPEATS} times in a row (${last.names.join(', ')})`
+		const [a, b, c, d] = failures.slice(-4)
+		if (d && a.sig === c.sig && b.sig === d.sig && a.sig !== b.sig) return `the checks keep alternating between two failures (${a.names.join(', ')} and ${b.names.join(', ')})`
+		return null
+	}
+
+	// Failures already on the base are outside the task: named once per session, never continued on.
+	function baseNote(gate, report) {
+		const fresh = (report?.already_failing_on_base ?? []).filter((name) => !gate.baseNoted.has(name))
+		for (const name of fresh) gate.baseNoted.add(name)
+		return fresh.length ? `Already failing on the base before this change (${fresh.join(', ')}): outside this task, so do not fix them here; tell the owner in one line.` : ''
+	}
+
+	async function stopLoop(sessionID, gate, reason, result) {
+		Object.assign(gate, { stopped: true, continued: true, failures: [] })
+		log('done-gate-stuck', { sessionID, reason })
+		const note = result ? baseNote(gate, result.report) : ''
+		await say(sessionID, `done gate stopped: ${reason}. Do not try again on your own. Stop now and ask the owner what to do, with real options you name: a different approach you would take (say concretely which), accepting the failure as known and stopping, or stopping here. Recommend one and say why.${result ? `\n${result.text}` : ''}${note ? `\n${note}` : ''}`)
+	}
+
+	async function doneGate(sessionID, info) {
+		const gate = doneState(sessionID)
+		const dir = info.location?.directory
+		if (gate.stopped || !dir) return
+		const key = await treeKey(dir)
+		if (!key) return
+		if (gate.continued && key === gate.failedKey) return stopLoop(sessionID, gate, 'you went idle again without changing anything since the checks failed', null)
+		if (!gate.continued && key === gate.turnKey) return // no files changed in this turn
+		if (green.has(key)) return
+		const result = await projectGate(dir)
+		if (result.verdict === 'unchecked') {
+			log('done-gate-unchecked', { sessionID, dir, reason: result.reason })
+			return
+		}
+		if (result.verdict === 'passed') {
+			green.add(key)
+			Object.assign(gate, { failures: [], failedKey: null })
+			const note = baseNote(gate, result.report)
+			if (note) await say(sessionID, `done gate: ${note}`)
+			return
+		}
+		gate.failedKey = key
+		gate.failures.push({ sig: result.sig, names: result.names })
+		const stuck = stuckReason(gate.failures)
+		if (stuck) return stopLoop(sessionID, gate, stuck, result)
+		const note = baseNote(gate, result.report)
+		if (gate.continued) {
+			log('done-gate-limit', { sessionID, dir })
+			if (note) await say(sessionID, `done gate: ${note}`)
+			return
+		}
+		gate.continued = true
+		log('done-gate', { sessionID, dir })
+		const dirty = key.endsWith('\nclean') ? '' : 'Uncommitted changes were not part of this check; commit them so the gate checks them.\n'
+		await say(sessionID, `done gate: ${result.text}\n${dirty}${note ? `${note}\n` : ''}Fix this before you finish, or tell the owner what blocks you.`)
+	}
+
+	// ---- the owner's words
+	async function ownerWordsCheck(sessionID) {
+		const found = findPlan(await messages(sessionID))
+		if (found.error) return
+		const key = `${sessionID}\n${found.hash}`
+		if (wordsChecked.has(key)) return
+		wordsChecked.add(key)
+		const missing = ownerValues(found.goal).filter((value) => !found.plan.includes(value))
+		if (!missing.length) return
+		log('owner-words', { sessionID, missing: missing.length })
+		await say(sessionID, `owner's words: the owner's first message gives exact values that this plan does not contain verbatim:\n${missing.map((v) => `- ${v}`).join('\n')}\nFor each, add it to the plan's acceptance checks verbatim, character for character, or name it under Out of scope with the reason. Then show the revised plan.`)
+	}
+
 	async function onIdle(event) {
 		try {
 			const { sessionID, background } = event
 			if (background?.length) return
-			const turn = turns.get(sessionID) ?? { continued: false }
-			if (turn.continued) return
 			const info = await sessionInfo(sessionID)
-			if (info?.agent !== 'build' || info?.parentID) return
-			const dir = info.location?.directory
-			if (!dir || !fs.existsSync(path.join(dir, 'dev-env'))) return
-			const key = await treeKey(dir)
-			if (!key || green.has(key)) return
-			const failed = await runChecks(dir)
-			if (!failed) {
-				green.add(key)
-				return
-			}
-			turns.set(sessionID, { continued: true })
-			log('done-gate', { sessionID, dir })
-			await ctx.session.synthetic({ sessionID, text: `${DONE_GATE} and they failed:\n${lastLines(failed)}\nFix this before you finish, or tell the owner what blocks you.` })
+			if (!info || info.parentID) return
+			if (info.agent === 'plan') await ownerWordsCheck(sessionID)
+			if (info.agent === 'build') await doneGate(sessionID, info)
 		} catch (err) {
 			log('idle-hook-error', { error: err.message })
 		}
 	}
 
-	return { onPrompt, onBuildCommand, beforeTool, onIdle, startBuild }
+	return { onPrompt, beforeTool, onIdle }
 }
 
 export default {
@@ -540,8 +853,5 @@ export default {
 		await ctx.session.hook('prompt', kit.onPrompt)
 		await ctx.session.hook('experimental.idle', kit.onIdle)
 		await ctx.tool.hook('execute.before', kit.beforeTool)
-		await ctx.command.transform((editor) => {
-			editor.add({ name: 'build', description: 'Build the approved plan of this Plan chat with the feature workflow', execute: kit.onBuildCommand })
-		})
 	},
 }
