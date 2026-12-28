@@ -3,9 +3,12 @@
 // A candidate is kept only if a replay of its triggering failure fails without it and passes
 // with it, and the fixed test set then passes with it. Code decides; agents only answer probes.
 // Every decision is appended to learning/decisions.jsonl; rules/system-rules.md is rendered from
-// the promoted ones. The gate refuses to run if its own files or the fixed set differ from what
-// the installer recorded, so nothing an agent edits can make a candidate pass.
+// the kept ones (promoted, not since retired). A kept lesson is re-checked against the probe it
+// was judged with and retired once it no longer prevents its failure. The gate refuses to run if
+// its own files or the fixed set differ from what the installer recorded, so nothing an agent
+// edits can make a candidate pass.
 //   promote-learnings run [--id <candidate id>] [--trials <n>]   judge pending candidates
+//   promote-learnings retire [--id <candidate id>] [--trials <n>] re-check kept lessons; drop the ones that no longer work
 //   promote-learnings fixed                                       the fixed set on the current setup
 //   promote-learnings list                                        candidates and their decisions
 import fs from 'node:fs'
@@ -141,11 +144,18 @@ export function decisions(p) {
 	return raw ? raw.split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
 }
 
+// The lessons that reach agents: promoted and not since retired.
+export function keptLessons(p) {
+	const all = decisions(p)
+	const retired = new Set(all.filter((d) => d.decision === 'retired').map((d) => d.candidate))
+	return all.filter((d) => d.decision === 'promoted' && !retired.has(d.candidate))
+}
+
 function record(p, decision, { refresh }) {
 	fs.mkdirSync(p.learning, { recursive: true })
 	fs.appendFileSync(path.join(p.learning, 'decisions.jsonl'), `${JSON.stringify(decision)}\n`)
-	if (decision.decision === 'promoted' && decision.role !== 'any') refresh()
-	const promoted = decisions(p).filter((d) => d.decision === 'promoted' && d.role === 'any')
+	if ((decision.decision === 'promoted' || decision.decision === 'retired') && decision.role !== 'any') refresh()
+	const promoted = keptLessons(p).filter((d) => d.role === 'any')
 	fs.mkdirSync(path.dirname(p.systemRules), { recursive: true })
 	const tmp = `${p.systemRules}.${process.pid}.tmp`
 	fs.writeFileSync(tmp, renderSystemRules(promoted))
@@ -153,9 +163,10 @@ function record(p, decision, { refresh }) {
 }
 
 // One agent call through OpenCode, in its own directory so a project config there can add a rule.
-export function opencodeRunner({ dir, agent, model, prompt, timeoutMs = CALL_TIMEOUT_MS }) {
+// `env` adds to this process's environment (a re-check points the config at a copy).
+export function opencodeRunner({ dir, agent, model, prompt, env = {}, timeoutMs = CALL_TIMEOUT_MS }) {
 	return new Promise((resolve, reject) => {
-		const child = spawn('opencode', ['run', '--standalone', '--archived', '--agent', agent, '-m', model, '--format', 'json', prompt], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] })
+		const child = spawn('opencode', ['run', '--standalone', '--archived', '--agent', agent, '-m', model, '--format', 'json', prompt], { cwd: dir, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
 		let out = ''
 		let err = ''
 		let timedOut = false
@@ -301,6 +312,107 @@ export async function promote(p, { runner = opencodeRunner, trials = 2, id = nul
 	return made
 }
 
+// A kept lesson is live, so "without it" needs a copy of the OpenCode config with it taken out:
+// the system rules re-rendered without it, agent prompts without its lines, and the config's
+// instructions pointing into the copy. Everything else links back to the live config.
+function configWithout(p, root, kept) {
+	const home = path.join(root, `${kept.candidate}-config`)
+	const oc = path.join(home, 'opencode')
+	fs.mkdirSync(oc, { recursive: true })
+	const intoCopy = (f) => (f.startsWith(`${p.oc}${path.sep}`) ? path.join(oc, path.relative(p.oc, f)) : f)
+	for (const name of fs.readdirSync(p.oc)) {
+		const from = path.join(p.oc, name)
+		const to = path.join(oc, name)
+		if (name === 'opencode.json') {
+			let cfg
+			try {
+				cfg = JSON.parse(fs.readFileSync(from, 'utf8'))
+			} catch (err) {
+				throw new GateError(`cannot copy ${from} for a re-check: ${err.message}`)
+			}
+			if (Array.isArray(cfg.instructions)) cfg.instructions = cfg.instructions.map(intoCopy)
+			fs.writeFileSync(to, `${JSON.stringify(cfg, null, 2)}\n`)
+		} else if ((name === 'rules' || name === 'agents') && fs.statSync(from).isDirectory()) {
+			fs.mkdirSync(to)
+			for (const f of fs.readdirSync(from)) {
+				const src = path.join(from, f)
+				if (src === p.systemRules) fs.writeFileSync(path.join(to, f), renderSystemRules(keptLessons(p).filter((d) => d.role === 'any' && d.candidate !== kept.candidate)))
+				else if (name === 'agents' && f.endsWith('.md') && fs.statSync(src).isFile()) fs.writeFileSync(path.join(to, f), dropLines(fs.readFileSync(src, 'utf8'), kept.lesson))
+				else fs.symlinkSync(src, path.join(to, f))
+			}
+		} else fs.symlinkSync(from, to)
+	}
+	return { XDG_CONFIG_HOME: home, ...(process.env.OPENCODE_CONFIG_DIR ? { OPENCODE_CONFIG_DIR: oc } : {}) }
+}
+
+const dropLines = (text, lesson) => text.split('\n').filter((l) => !l.includes(lesson)).join('\n')
+
+// The recorded probe of a kept lesson, or why there is none to re-judge it with.
+function recordedProbe(kept) {
+	if (!kept.replay?.case) return { why: 'no recorded probe' }
+	try {
+		return { replay: validateCase(kept.replay.case) }
+	} catch (err) {
+		return { why: `its recorded probe is not usable: ${err.message}` }
+	}
+}
+
+// Re-judges a kept lesson the way the gate judged it: the probe without the lesson must still
+// fail, and with it must pass in every trial. Otherwise it no longer prevents its failure.
+async function rejudge(p, kept, replay, { runner, trials, tier, root }) {
+	const m = meter(runner)
+	const out = (decision, reason, log) => ({ at: new Date().toISOString(), candidate: kept.candidate, lesson: kept.lesson, role: kept.role, decision, reason, replay: log, usd: m.usd(), calls: m.calls.length })
+	const env = configWithout(p, root, kept)
+	const call = (opts) => m.call({ ...opts, env })
+	const base = makeArm(root, `${kept.candidate}-without`)
+	const withLesson = makeArm(root, `${kept.candidate}-with`, renderSystemRules([kept], 'System rules on trial'))
+	const without = []
+	for (let i = 0; i < trials; i++) without.push(await probe(call, tier, replay, base))
+	const log = { case: replay, without: without.map((r) => r.answer) }
+	if (without.every((r) => r.pass)) return out('retired', 'no longer reproduces: without the lesson the setup already answers its replay correctly, so it prevents nothing', log)
+	const withIt = []
+	for (let i = 0; i < trials; i++) {
+		const r = await probe(call, tier, replay, withLesson)
+		withIt.push(r)
+		if (!r.pass) return out('retired', `no longer prevents its failure: ${r.misses.join('; ')}`, { ...log, with: withIt.map((x) => x.answer) })
+	}
+	const failed = without.filter((r) => !r.pass).length
+	return out('kept', `still prevents its failure: the replay failed without it in ${failed} of ${trials} runs and passed with it in ${trials} of ${trials}`, { ...log, with: withIt.map((x) => x.answer) })
+}
+
+export async function retire(p, { runner = opencodeRunner, trials = 2, id = null, log = console.log, refresh = () => refreshAgentPrompts(process.env, log) } = {}) {
+	checkIntegrity(p)
+	const tier = loadTiers(p)
+	const kept = keptLessons(p)
+	if (id && !kept.some((d) => d.candidate === id)) throw new GateError(`no kept lesson with id ${id}; see promote-learnings list`)
+	const due = kept.filter((d) => !id || d.candidate === id)
+	if (!due.length) {
+		log('no kept lessons')
+		return []
+	}
+	fs.mkdirSync(p.work, { recursive: true })
+	const root = fs.mkdtempSync(path.join(p.work, 'retire-'))
+	const made = []
+	try {
+		for (const k of due) {
+			const { replay, why } = recordedProbe(k)
+			if (!replay) {
+				made.push({ candidate: k.candidate, lesson: k.lesson, role: k.role, decision: 'not re-judged', reason: `cannot be re-judged: ${why}; kept` })
+				log(`not re-judged ${k.candidate} [${k.role}] ${k.lesson}\n          cannot be re-judged: ${why}; kept`)
+				continue
+			}
+			const d = await rejudge(p, k, replay, { runner, trials, tier, root })
+			checkIntegrity(p) // nothing may have touched the gate while its probes ran
+			record(p, d, { refresh })
+			made.push(d)
+			log(`${d.decision.padEnd(9)} ${k.candidate} [${k.role}] ${k.lesson}\n          ${d.reason} ($${d.usd}, ${d.calls} calls)`)
+		}
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+	return made
+}
+
 export async function runFixed(p, { runner = opencodeRunner, log = console.log } = {}) {
 	checkIntegrity(p)
 	const tier = loadTiers(p)
@@ -333,6 +445,7 @@ export function listing(p) {
 }
 
 const HELP = `usage: promote-learnings run [--id <candidate id>] [--trials <n>]   judge pending candidates (model calls; minutes each)
+       promote-learnings retire [--id <candidate id>] [--trials <n>] re-check kept lessons on their recorded probes; retire the ones that no longer prevent their failure
        promote-learnings fixed                                       run the fixed test set on the current setup
        promote-learnings list                                        candidates and their decisions`
 
@@ -343,10 +456,17 @@ async function main(argv) {
 		return i === -1 ? null : rest[i + 1]
 	}
 	const p = gatePaths()
+	const trials = () => {
+		const n = Number(flag('trials') ?? 2)
+		if (!Number.isInteger(n) || n < 1 || n > 5) throw new GateError('--trials must be 1 to 5')
+		return n
+	}
 	if (cmd === 'run') {
-		const trials = Number(flag('trials') ?? 2)
-		if (!Number.isInteger(trials) || trials < 1 || trials > 5) throw new GateError('--trials must be 1 to 5')
-		await promote(p, { trials, id: flag('id') })
+		await promote(p, { trials: trials(), id: flag('id') })
+		return 0
+	}
+	if (cmd === 'retire') {
+		await retire(p, { trials: trials(), id: flag('id') })
 		return 0
 	}
 	if (cmd === 'fixed') return (await runFixed(p)).every((r) => r.pass) ? 0 : 1
