@@ -201,6 +201,7 @@ Commands:
 - `promote-learnings list` shows the candidates and their decisions.
 - `promote-learnings fixed` runs the fixed set on the current setup, as a calibration.
 - `promote-learnings run [--id <id>] [--trials <n>]` judges candidates. Each one costs about 15 to 20 model calls.
+- `promote-learnings retire [--id <id>] [--trials <n>]` re-checks each kept lesson on the probe it was judged with. Both runs use a copy of the OpenCode config with that lesson taken out; the second adds it back. A lesson whose failure no longer happens without it, or that fails with it, gets a `retired` decision in `learning/decisions.jsonl` and leaves `system-rules.md` and the role prompts. A lesson with no recorded probe is reported as "cannot be re-judged" and kept.
 
 ## Tests
 
