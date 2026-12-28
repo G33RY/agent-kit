@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# dev-env: this project's dev environment contract (install, env, start, ready,
-# check, stop, build). Runs the engine next to it with the Node on PATH.
-# Added by agent-kit bin/dev-env-add; configuration in dev-env.json.
-set -euo pipefail
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec node "$here/dev-env.mjs" "$@"
