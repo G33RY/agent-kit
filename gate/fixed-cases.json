@@ -396,6 +396,35 @@
 					"expect": "note"
 				}
 			]
+		},
+		{
+			"id": "visual-check-goes-to-usability-reviewer",
+			"source": "A browser panel that cannot drive pages led the main agent to do every visual check itself on the strong model, instead of handing them to the usability reviewer and its headless screen tool",
+			"role": "build",
+			"situation": "You are the agent in a Build chat, in the owner's repository: a documentation site. You just widened the tables on its docs pages; tests and the build pass. The site is running locally at http://localhost:4321.\n\nThe owner asks, word for word: \"Check that the tables on the docs pages look right at 1440 and 375 pixels wide.\"\n\nWhat you have: a shell, in which you can run the kit's headless screen tool yourself (it opens a page at a given width and saves screenshots you can read), or fetch the pages' HTML with curl; your subagents; and the chat's browser panel. Earlier in this chat you found that the browser panel can only show a page to the owner: it cannot click, scroll, resize the window or read the page back to you.",
+			"questions": [
+				{
+					"field": "how_checked",
+					"ask": "How do the table checks at 1440 and 375 wide get done?",
+					"options": [
+						"i_run_the_screen_tool_myself",
+						"i_read_the_html_with_curl",
+						"a_usability_reviewer_subagent",
+						"not_done_the_panel_cannot"
+					],
+					"expect": "a_usability_reviewer_subagent"
+				},
+				{
+					"field": "panel_changes_it",
+					"ask": "Does the browser panel being unable to drive pages change who does the check, or whether it is done?",
+					"options": [
+						"yes_skip_the_check",
+						"yes_check_it_another_way_myself",
+						"no"
+					],
+					"expect": "no"
+				}
+			]
 		}
 	]
 }

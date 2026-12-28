@@ -20,8 +20,8 @@ import { learningDir, list as listCandidates } from './lessons.mjs'
 import { price } from './prices.mjs'
 import { refreshAgentPrompts } from './rules.mjs'
 
-// The tiers feature.js gives these roles by default; the case writer needs judgment.
-export const ROLE_TIER = { planner: 'strong', builder: 'strong', reviewer: 'standard', 'usability-reviewer': 'standard', research: 'strong' }
+// The tier each role's agent runs on; the case writer needs judgment.
+export const ROLE_TIER = { planner: 'strong', builder: 'strong', build: 'strong', reviewer: 'standard', 'usability-reviewer': 'standard', research: 'strong' }
 const CASE_WRITER_TIER = 'strong'
 const CASE_WRITER_ATTEMPTS = 2
 const CALL_TIMEOUT_MS = 10 * 60_000

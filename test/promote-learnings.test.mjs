@@ -61,7 +61,7 @@ test('a candidate that fixes its replay and passes the fixed set is promoted int
 	assert.ok(d.usd > 0, 'cost is priced')
 	assert.doesNotMatch(fs.readFileSync(g.systemRules, 'utf8'), new RegExp(LESSON), 'a builder lesson goes into the builder prompt, not the file every agent loads')
 	assert.equal(refreshed, 1, 'the agent prompts were re-rendered once')
-	assert.equal(w.calls.filter((c) => c.agent === 'builder' || c.agent === 'planner' || c.agent === 'reviewer').length, 2 + 2 + loadFixed(g).length)
+	assert.equal(w.calls.filter((c) => c.agent !== 'case-writer').length, 2 + 2 + loadFixed(g).length)
 	assert.match(listing(g)[0], /promoted/)
 	const again = world(g)
 	assert.deepEqual(await promote(g, { ...quiet, runner: again.runner }), [])
