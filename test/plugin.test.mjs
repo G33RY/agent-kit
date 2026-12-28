@@ -7,34 +7,24 @@ import { createAgentKit, parseInstalls, externalHosts, findPlan, DEFAULTS } from
 
 // ---------------------------------------------------------------- fakes
 
-const repo = () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-plugin-'))
-	fs.writeFileSync(path.join(dir, 'dev-env'), '#!/bin/sh\n')
-	return dir
-}
+const repo = () => fs.mkdtempSync(path.join(os.tmpdir(), 'kit-plugin-'))
 
 const PLAN = '## Need\nA dark mode.\n\n## Acceptance checks\n- A1: the toggle says "Dark"\n\n## Steps\n1. Add it.\n\n## Out of scope\nThemes.\n'
+const PROJECT_CHECKS = '/kit/bin/project-checks.mjs'
 
 // A fake OpenCode plugin context: sessions with an agent, a directory and messages.
-function fakeCtx({ sessions = {}, reviewReply = '{"blocking":[],"notes":[]}' } = {}) {
-	const calls = { prompts: [], synthetic: [], created: [] }
-	const store = new Map()
+function fakeCtx({ sessions = {} } = {}) {
+	const calls = { prompts: [], synthetic: [], created: [], contextCalls: 0 }
 	const ctx = {
 		location: { directory: '/nowhere' },
-		storage: { get: async (k) => store.get(k), set: async (k, v) => store.set(k, v) },
 		session: {
 			get: async ({ sessionID }) => sessions[sessionID]?.info ?? null,
-			context: async ({ sessionID }) => sessions[sessionID]?.messages ?? [],
-			create: async (input) => {
-				calls.created.push(input)
-				const id = `ses_review${calls.created.length}`
-				sessions[id] = { info: { id, agent: input.agent, location: input.location }, messages: [] }
-				return { id }
+			context: async ({ sessionID }) => {
+				calls.contextCalls++
+				return sessions[sessionID]?.messages ?? []
 			},
-			prompt: async (input) => {
-				calls.prompts.push(input)
-				if (input.sessionID.startsWith('ses_review')) sessions[input.sessionID].messages.push({ type: 'assistant', content: [{ type: 'text', text: reviewReply }] })
-			},
+			create: async (input) => calls.created.push(input),
+			prompt: async (input) => calls.prompts.push(input),
 			wait: async () => {},
 			synthetic: async (input) => calls.synthetic.push(input),
 		},
@@ -42,7 +32,7 @@ function fakeCtx({ sessions = {}, reviewReply = '{"blocking":[],"notes":[]}' } =
 	return { ctx, calls, sessions }
 }
 
-// A fake fetch: npm, PyPI and OSV answers by URL, and OpenChamber's start route.
+// A fake fetch: npm, PyPI and OSV answers by URL.
 function fakeFetch(routes = {}) {
 	const seen = []
 	const fetchImpl = async (url, init = {}) => {
@@ -56,8 +46,8 @@ function fakeFetch(routes = {}) {
 }
 
 const passing = async () => ({ code: 0, output: '', timedOut: false })
-const config = (over = {}) => ({ ...DEFAULTS, reviewerModel: 'acme/mid', ...over })
-const kit = (opts = {}) => createAgentKit({ env: { OPENCHAMBER_AGENT_TOOL_URL: 'http://127.0.0.1:4100/api/agent-tool' }, run: passing, config: config(opts.config), ...opts })
+const config = (over = {}) => ({ ...DEFAULTS, projectChecks: PROJECT_CHECKS, ...over })
+const kit = (opts = {}) => createAgentKit({ env: {}, run: passing, config: config(opts.config), ...opts })
 const blocked = async (p) => {
 	try {
 		await p
@@ -67,6 +57,20 @@ const blocked = async (p) => {
 	}
 }
 const shell = (command, extra = {}) => ({ tool: 'shell', agent: 'builder', sessionID: 's1', input: { command }, ...extra })
+
+// project-checks answers: what `node <projectChecks> gate --json` prints.
+const report = (over = {}) => ({ ok: true, dir: '/r', head: 'abc', base: 'def', checks: [], already_failing_on_base: [], new_failures: [], not_checked: [], guard: { refused: [], ask_owner: [], notes: [] }, summary: '', ...over })
+const failing = (name, cause, over = {}) => report({ ok: false, checks: [{ name, command: `npm run ${name}`, status: 'failed', exit: 1, cause }], new_failures: [name], summary: `${name} failed`, ...over })
+const answer = (json, code = json.ok ? 0 : 1) => ({ code, output: `${JSON.stringify(json)}\n`, timedOut: false })
+
+// A fake `run`: git answers from a tree the test can change, project-checks from `checks`.
+const gitRun = (checks, { tree = { head: 'abc123', status: '' }, record = [] } = {}) => async (command, opts) => {
+	record.push({ command, cwd: opts?.cwd })
+	if (command.startsWith('git rev-parse')) return { code: 0, output: `${tree.head}\n` }
+	if (command.startsWith('git status')) return { code: 0, output: tree.status }
+	return checks(command, opts)
+}
+const gateCalls = (record) => record.filter((r) => r.command.startsWith('node '))
 
 // ---------------------------------------------------------------- package check
 
@@ -136,142 +140,148 @@ test('the 12th search in a row is stopped once and pointed at explore; any other
 	for (let i = 0; i < 20; i++) assert.equal(await blocked(own.beforeTool({ tool: 'read', agent: 'explore', sessionID: 's2', input: {} })), null)
 })
 
-// ---------------------------------------------------------------- build trigger
+// ---------------------------------------------------------------- plans
 
-function planChat({ agent = 'plan', messages } = {}) {
-	return {
-		s1: {
-			info: { id: 's1', agent, location: { directory: '/work/app' } },
-			messages: messages ?? [
-				{ type: 'user', content: [{ type: 'text', text: 'Add a dark mode toggle' }] },
-				{ type: 'assistant', content: [{ type: 'text', text: `Here is the plan.\n\n${PLAN}` }] },
-			],
-		},
-	}
-}
-
-test('"build" in a Plan chat starts the feature workflow from the latest plan, reporting into that chat, once', async () => {
-	const { ctx } = fakeCtx({ sessions: planChat() })
-	const { fetchImpl, seen } = fakeFetch({ 'http://127.0.0.1:4100/api/openchamber/workflows/start': [200, { runId: 'run_1' }] })
-	const k = kit({ ctx, fetchImpl })
-	const event = { sessionID: 's1', prompt: { text: 'build' } }
-	await k.onPrompt(event)
-	assert.equal(seen.length, 1)
-	const body = JSON.parse(seen[0].init.body)
-	assert.deepEqual(body, { directory: '/work/app', name: 'feature', sessionId: 's1', args: { goal: 'Add a dark mode toggle', plan: PLAN.trim() } })
-	assert.match(event.prompt.text, /started as run_1/)
-	const again = { sessionID: 's1', prompt: { text: 'build' } }
-	await k.onPrompt(again)
-	assert.equal(seen.length, 1, 'the same plan is not started twice')
-	assert.match(again.prompt.text, /already running as run_1/)
-})
-
-test('/build does the same as "build"', async () => {
-	const { ctx, calls } = fakeCtx({ sessions: planChat() })
-	const { fetchImpl, seen } = fakeFetch({ 'http://127.0.0.1:4100/api/openchamber/workflows/start': [200, { runId: 'run_2' }] })
-	await kit({ ctx, fetchImpl }).onBuildCommand({ sessionID: 's1' })
-	assert.equal(seen.length, 1)
-	assert.match(calls.prompts[0].text, /started as run_2/)
-})
-
-test('only exactly "build" triggers, only in a Plan chat, and never without a settled plan', async () => {
-	const start = { 'http://127.0.0.1:4100/api/openchamber/workflows/start': [200, { runId: 'run_x' }] }
-	for (const text of ['build it', 'Build the toggle', 'build.', 'please build']) {
-		const { fetchImpl, seen } = fakeFetch(start)
-		const event = { sessionID: 's1', prompt: { text } }
-		await kit({ ctx: fakeCtx({ sessions: planChat() }).ctx, fetchImpl }).onPrompt(event)
-		assert.equal(seen.length, 0, text)
-		assert.equal(event.prompt.text, text, 'other messages are untouched')
-	}
-	const { fetchImpl, seen } = fakeFetch(start)
-	const inBuild = { sessionID: 's1', prompt: { text: 'build' } }
-	await kit({ ctx: fakeCtx({ sessions: planChat({ agent: 'build' }) }).ctx, fetchImpl }).onPrompt(inBuild)
-	assert.equal(seen.length, 0)
-	assert.equal(inBuild.prompt.text, 'build', 'in a Build chat "build" is an ordinary message')
-	const open = planChat({ messages: [{ type: 'user', text: 'Add it' }, { type: 'assistant', text: `${PLAN}\n## Open questions\n- Which colour? Options: grey, black. Recommended: grey.` }] })
-	const pending = { sessionID: 's1', prompt: { text: 'build' } }
-	await kit({ ctx: fakeCtx({ sessions: open }).ctx, fetchImpl }).onPrompt(pending)
-	assert.equal(seen.length, 0)
-	assert.match(pending.prompt.text, /Building could not start: the plan still has open questions/)
+test('findPlan finds the latest settled plan; a plan with open questions or no plan is not settled', () => {
+	const found = findPlan([{ type: 'user', text: 'Add a dark mode toggle' }, { type: 'assistant', text: `Here is the plan.\n\n${PLAN}` }])
+	assert.equal(found.goal, 'Add a dark mode toggle')
+	assert.equal(found.plan, PLAN.trim())
+	assert.match(found.hash, /^[0-9a-f]{64}$/)
+	assert.match(findPlan([{ type: 'user', text: 'Add it' }, { type: 'assistant', text: `${PLAN}\n## Open questions\n- Which colour? Options: grey, black. Recommended: grey.` }]).error, /open questions/)
 	assert.match(findPlan([{ type: 'user', text: 'x' }, { type: 'assistant', text: 'Sure, sounds good.' }]).error, /there is no plan yet/)
 })
 
-test('without OpenChamber, or when it refuses, the owner is told why building did not start', async () => {
-	const { ctx } = fakeCtx({ sessions: planChat() })
-	const outside = { sessionID: 's1', prompt: { text: 'build' } }
-	await createAgentKit({ ctx, env: {}, run: passing, config: config() }).onPrompt(outside)
-	assert.match(outside.prompt.text, /not running under OpenChamber/)
-	const { fetchImpl } = fakeFetch({ 'http://127.0.0.1:4100/api/openchamber/workflows/start': [404, { error: 'workflow feature not found' }] })
-	const refused = { sessionID: 's1', prompt: { text: 'build' } }
-	await kit({ ctx: fakeCtx({ sessions: planChat() }).ctx, fetchImpl }).onPrompt(refused)
-	assert.match(refused.prompt.text, /OpenChamber refused to start the workflow \(HTTP 404: .*workflow feature not found/)
+test('the build trigger is gone: "build" in a Plan chat is an ordinary message and no /build command is offered', async () => {
+	const sessions = { s1: { info: { id: 's1', agent: 'plan', location: { directory: '/work/app' } }, messages: [{ type: 'user', text: 'Add it' }, { type: 'assistant', text: PLAN }] } }
+	const { ctx, calls } = fakeCtx({ sessions })
+	const { fetchImpl, seen } = fakeFetch({})
+	const k = kit({ ctx, fetchImpl })
+	const event = { sessionID: 's1', prompt: { text: 'build' } }
+	await k.onPrompt(event)
+	assert.equal(event.prompt.text, 'build')
+	assert.equal(seen.length, 0)
+	assert.equal(calls.prompts.length, 0)
+	assert.equal(k.onBuildCommand, undefined)
+	assert.equal(k.startBuild, undefined)
+	const added = []
+	const plugin = (await import('../global/plugins/agent-kit/index.js')).default
+	const hooks = []
+	await plugin.setup({ ...ctx, session: { ...ctx.session, hook: async (name) => hooks.push(name) }, tool: { hook: async (name) => hooks.push(name) }, command: { transform: async (fn) => fn({ add: (c) => added.push(c) }) } })
+	assert.deepEqual(added, [])
+	assert.ok(!('featureWorkflow' in DEFAULTS) && !('reviewerAgent' in DEFAULTS) && !('reviewerModel' in DEFAULTS))
 })
 
 // ---------------------------------------------------------------- push gate
 
-const gitRun = (checks, record = []) => async (command, opts) => {
-	record.push(command)
-	if (command.startsWith('git rev-parse')) return { code: 0, output: 'abc123\n' }
-	if (command.startsWith('git status')) return { code: 0, output: '' }
-	return checks(command, opts)
-}
-
-test('a push runs ./dev-env check and build first and is blocked with the failing lines', async () => {
+test('a push runs project-checks gate on the repository and is blocked on ok=false with the cause lines and refusals', async () => {
 	const dir = repo()
-	const { ctx } = fakeCtx()
-	const run = gitRun(async () => ({ code: 1, output: 'FAIL test/a.test.js\n  expected 2, got 3\n' }))
-	const msg = await blocked(kit({ ctx, run }).beforeTool(shell('git push origin main', { input: { command: 'git push origin main', workdir: dir } })))
-	assert.match(msg, /Push blocked: \.\/dev-env check and build failed \(exit 1\):\nFAIL test\/a\.test\.js\n {2}expected 2, got 3/)
-})
-
-test('after the checks pass, a cheaper-tier reviewer reads the change; a blocking finding stops the push', async () => {
-	const dir = repo()
-	const { ctx, calls } = fakeCtx({ reviewReply: 'Done.\n{"blocking":[{"file":"src/a.js","issue":"deletes user data","evidence":"line 9 drops the table"}],"notes":[]}' })
-	const msg = await blocked(kit({ ctx, run: gitRun(passing) }).beforeTool(shell('git push', { input: { command: 'git push', workdir: dir } })))
-	assert.match(msg, /review before the push found blocking problems[\s\S]*src\/a\.js: deletes user data \(line 9 drops the table\)/)
-	assert.deepEqual(calls.created[0].model, { providerID: 'acme', id: 'mid' })
-	assert.equal(calls.created[0].agent, 'reviewer')
-	assert.deepEqual(calls.created[0].location, { directory: dir })
-	assert.equal(calls.created[0].parentID, undefined, 'the review does not wake the chat that pushes')
-})
-
-test('a clean review lets the push through, and the same tree is not checked twice; --no-verify is refused', async () => {
-	const dir = repo()
-	const { ctx, calls } = fakeCtx()
 	const record = []
-	const k = kit({ ctx, run: gitRun(passing, record) })
+	const run = gitRun(async () => answer(failing('test', 'FAIL test/a.test.js\n  expected 2, got 3', { guard: { refused: [{ file: 'test/b.test.js', line: 4, what: 'focused test (.only)' }], ask_owner: [], notes: [] } })), { record })
+	const msg = await blocked(kit({ ctx: fakeCtx().ctx, run }).beforeTool(shell('git push origin main', { input: { command: 'git push origin main', workdir: dir } })))
+	assert.match(msg, /^Push blocked/)
+	assert.match(msg, /test[\s\S]*FAIL test\/a\.test\.js\n\s*expected 2, got 3/)
+	assert.match(msg, /test\/b\.test\.js:4[\s\S]*focused test \(\.only\)/)
+	const [call] = gateCalls(record)
+	assert.equal(call.command, `node '${PROJECT_CHECKS}' gate --json --dir '${dir}'`)
+	assert.equal(call.cwd, dir)
+})
+
+test('paths are quoted safely in the gate command', async () => {
+	const record = []
+	const run = gitRun(async () => answer(report()), { record })
+	await kit({ ctx: fakeCtx().ctx, run, config: { projectChecks: "/kit's/bin/project-checks.mjs" } }).beforeTool(shell('git push', { input: { command: 'git push', workdir: "/tmp/it's $HOME" } }))
+	assert.equal(gateCalls(record)[0].command, `node '/kit'\\''s/bin/project-checks.mjs' gate --json --dir '/tmp/it'\\''s $HOME'`)
+})
+
+test('a passing gate lets the push through, the same tree is not checked twice; --no-verify is refused', async () => {
+	const dir = repo()
+	const record = []
+	const k = kit({ ctx: fakeCtx().ctx, run: gitRun(async () => answer(report()), { record }) })
 	const push = shell('git push', { input: { command: 'git push', workdir: dir } })
 	assert.equal(await blocked(k.beforeTool(push)), null)
 	assert.equal(await blocked(k.beforeTool(push)), null)
-	assert.equal(record.filter((c) => c.includes('dev-env')).length, 1)
-	assert.equal(calls.created.length, 1)
+	assert.equal(gateCalls(record).length, 1)
 	assert.match(await blocked(k.beforeTool(shell('git push --no-verify', { input: { command: 'git push --no-verify', workdir: dir } }))), /--no-verify is blocked/)
 	assert.equal(await blocked(k.beforeTool(shell('gh pr create --fill', { input: { command: 'gh pr create --fill', workdir: dir } }))), null, 'gh pr create on the same green tree')
+	assert.equal(gateCalls(record).length, 1)
 })
 
-test('a review that answers with no usable verdict blocks the push', async () => {
+test('a project with no project scripts pushes with a one-line note that nothing was checked, never "passed"', async () => {
 	const dir = repo()
-	const { ctx } = fakeCtx({ reviewReply: 'Looks fine to me!' })
-	assert.match(await blocked(kit({ ctx, run: gitRun(passing) }).beforeTool(shell('git push', { input: { command: 'git push', workdir: dir } }))), /gave no usable answer/)
+	const { ctx, calls } = fakeCtx()
+	const run = gitRun(async () => ({ code: 2, output: '{"ok":false,"summary":"no project scripts found; nothing can be checked"}\n' }))
+	assert.equal(await blocked(kit({ ctx, run }).beforeTool(shell('git push', { sessionID: 'p1', input: { command: 'git push', workdir: dir } }))), null)
+	assert.equal(calls.synthetic.length, 1)
+	assert.equal(calls.synthetic[0].sessionID, 'p1')
+	assert.match(calls.synthetic[0].text, /nothing was checked/i)
+	assert.equal(calls.synthetic[0].text.trim().split('\n').length, 1)
+	assert.doesNotMatch(calls.synthetic[0].text, /passed/i)
+})
+
+test('a missing projectChecks setting is logged and treated as nothing checked, never as passed', async () => {
+	const dir = repo()
+	const logFile = path.join(repo(), 'plugin.log')
+	const { ctx, calls } = fakeCtx()
+	const record = []
+	const k = kit({ ctx, run: gitRun(passing, { record }), config: { projectChecks: undefined, logFile } })
+	assert.equal(await blocked(k.beforeTool(shell('git push', { input: { command: 'git push', workdir: dir } }))), null)
+	assert.equal(gateCalls(record).length, 0)
+	assert.match(calls.synthetic[0].text, /nothing was checked/i)
+	assert.doesNotMatch(calls.synthetic[0].text, /passed/i)
+	assert.match(fs.readFileSync(logFile, 'utf8'), /project-checks-missing/)
+	assert.equal(await blocked(k.beforeTool(shell('git push', { input: { command: 'git push', workdir: dir } }))), null)
+	assert.equal(calls.synthetic.length, 2, 'not cached as green: the note comes every time')
+})
+
+test('a gate that cannot run or answers with no usable JSON blocks the push', async () => {
+	const dir = repo()
+	const push = shell('git push', { input: { command: 'git push', workdir: dir } })
+	const notRepo = gitRun(async () => ({ code: 2, output: '{"ok":false,"summary":"not a git repository"}' }))
+	assert.match(await blocked(kit({ ctx: fakeCtx().ctx, run: notRepo }).beforeTool(push)), /Push blocked[\s\S]*not a git repository/)
+	const crash = gitRun(async () => ({ code: 1, output: 'node:internal/modules/cjs/loader\nError: Cannot find module' }))
+	assert.match(await blocked(kit({ ctx: fakeCtx().ctx, run: crash }).beforeTool(push)), /Push blocked[\s\S]*no usable answer[\s\S]*Cannot find module/)
+	const slow = gitRun(async () => ({ code: 124, output: '', timedOut: true }))
+	assert.match(await blocked(kit({ ctx: fakeCtx().ctx, run: slow }).beforeTool(push)), /Push blocked[\s\S]*did not finish/)
 })
 
 // ---------------------------------------------------------------- done gate
 
+const buildChat = (dir, id = 'b1') => ({ [id]: { info: { id, agent: 'build', location: { directory: dir } }, messages: [] } })
+
 test('a Build chat whose checks fail at done gets one extra turn with the failure, not two', async () => {
 	const dir = repo()
-	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } }, messages: [] } }
-	const { ctx, calls } = fakeCtx({ sessions })
-	const k = kit({ ctx, run: gitRun(async () => ({ code: 2, output: 'lint: 3 problems\n' })) })
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h1', status: '' }
+	const k = kit({ ctx, run: gitRun(async () => answer(failing('lint', 'src/a.js:3 no-unused-vars')), { tree }) })
 	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'fix the typo' } })
+	tree.head = 'h2'
 	await k.onIdle({ sessionID: 'b1', background: [] })
 	assert.equal(calls.synthetic.length, 1)
-	assert.match(calls.synthetic[0].text, /check and \.\/dev-env build and they failed:\n\.\/dev-env check and build failed \(exit 2\):\nlint: 3 problems/)
+	assert.match(calls.synthetic[0].text, /lint[\s\S]*src\/a\.js:3 no-unused-vars/)
 	await k.onPrompt({ sessionID: 'b1', prompt: { text: calls.synthetic[0].text } })
+	tree.head = 'h3'
 	await k.onIdle({ sessionID: 'b1', background: [] })
 	assert.equal(calls.synthetic.length, 1, 'at most one extra turn')
 	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'try again' } })
+	tree.head = 'h4'
 	await k.onIdle({ sessionID: 'b1', background: [] })
 	assert.equal(calls.synthetic.length, 2, 'a new owner message is a new turn')
+})
+
+test('the done gate runs only when files changed in the turn, in any git repository', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h1', status: '' }
+	const record = []
+	const k = kit({ ctx, run: gitRun(async () => answer(failing('test', 'boom')), { tree, record }) })
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'what does this do?' } })
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(gateCalls(record).length, 0)
+	assert.equal(calls.synthetic.length, 0)
+	tree.status = ' M src/a.js\n'
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(gateCalls(record).length, 1, 'an uncommitted change counts as a change')
+	assert.equal(calls.synthetic.length, 1)
 })
 
 test('the done gate leaves passing trees, other agents, child sessions and running background work alone', async () => {
@@ -282,12 +292,182 @@ test('the done gate leaves passing trees, other agents, child sessions and runni
 		child: { info: { id: 'child', agent: 'build', parentID: 'ok', location: { directory: dir } } },
 	}
 	const { ctx, calls } = fakeCtx({ sessions })
-	await kit({ ctx, run: gitRun(passing) }).onIdle({ sessionID: 'ok', background: [] })
-	const failing = kit({ ctx, run: gitRun(async () => ({ code: 1, output: 'x' })) })
-	await failing.onIdle({ sessionID: 'plan', background: [] })
-	await failing.onIdle({ sessionID: 'child', background: [] })
-	await failing.onIdle({ sessionID: 'ok', background: ['job_1'] })
+	await kit({ ctx, run: gitRun(async () => answer(report())) }).onIdle({ sessionID: 'ok', background: [] })
+	const red = kit({ ctx, run: gitRun(async () => answer(failing('test', 'x'))) })
+	await red.onIdle({ sessionID: 'plan', background: [] })
+	await red.onIdle({ sessionID: 'child', background: [] })
+	await red.onIdle({ sessionID: 'ok', background: ['job_1'] })
 	assert.equal(calls.synthetic.length, 0)
+})
+
+test('failures already on the base are reported once per session as outside the task, and never loop', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h1', status: '' }
+	const base = report({ already_failing_on_base: ['lint'], checks: [{ name: 'lint', command: 'npm run lint', status: 'failed', exit: 1, cause: 'old.js:1 error' }] })
+	const k = kit({ ctx, run: gitRun(async () => answer(base), { tree }) })
+	for (let i = 2; i < 6; i++) {
+		await k.onPrompt({ sessionID: 'b1', prompt: { text: `change ${i}` } })
+		tree.head = `h${i}`
+		await k.onIdle({ sessionID: 'b1', background: [] })
+	}
+	assert.equal(calls.synthetic.length, 1)
+	assert.match(calls.synthetic[0].text, /lint/)
+	assert.match(calls.synthetic[0].text, /already fail[\s\S]*base/i)
+	assert.match(calls.synthetic[0].text, /outside (this|the) task/i)
+	assert.match(calls.synthetic[0].text, /tell the owner/i)
+})
+
+test('a new failure with a base failure: one continuation for the new one; the base one is named as outside the task', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h1', status: '' }
+	const both = failing('test', 'expected 1, got 2', { already_failing_on_base: ['lint'] })
+	const k = kit({ ctx, run: gitRun(async () => answer(both), { tree }) })
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'add it' } })
+	tree.head = 'h2'
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(calls.synthetic.length, 1)
+	assert.match(calls.synthetic[0].text, /expected 1, got 2/)
+	assert.match(calls.synthetic[0].text, /lint[\s\S]*outside (this|the) task/i)
+})
+
+// ---------------------------------------------------------------- stuck-loop stop
+
+const STOP = /stop[\s\S]*ask the owner[\s\S]*different approach[\s\S]*accept[\s\S]*known[\s\S]*stop(ping)? here/i
+
+async function idleRounds(k, tree, rounds) {
+	for (const [i, owner] of rounds.entries()) {
+		if (owner) await k.onPrompt({ sessionID: 'b1', prompt: { text: `owner message ${i}` } })
+		tree.head = `t${i}`
+		await k.onIdle({ sessionID: 'b1', background: [] })
+	}
+}
+
+test('the same failure 3 times stops the continuations with one message to ask the owner with real options', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h0', status: '' }
+	const k = kit({ ctx, run: gitRun(async () => answer(failing('test', 'expected 1, got 2')), { tree }) })
+	await idleRounds(k, tree, [true, true, true])
+	assert.equal(calls.synthetic.length, 3)
+	assert.doesNotMatch(calls.synthetic[1].text, STOP)
+	assert.match(calls.synthetic[2].text, STOP)
+	assert.match(calls.synthetic[2].text, /3 times/)
+	tree.head = 'again'
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(calls.synthetic.length, 3, 'nothing more in this turn')
+})
+
+test('two failures alternating A,B,A,B stop the continuations', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h0', status: '' }
+	let n = 0
+	const k = kit({ ctx, run: gitRun(async () => answer(n++ % 2 ? failing('lint', 'b.js:1 semi') : failing('test', 'expected 1, got 2')), { tree }) })
+	await idleRounds(k, tree, [true, true, true, true])
+	assert.equal(calls.synthetic.length, 4)
+	for (const m of calls.synthetic.slice(0, 3)) assert.doesNotMatch(m.text, STOP)
+	assert.match(calls.synthetic[3].text, STOP)
+	assert.match(calls.synthetic[3].text, /alternat/i)
+})
+
+test('going idle again with an unchanged tree right after a gate failure stops with one message', async () => {
+	const dir = repo()
+	const { ctx, calls } = fakeCtx({ sessions: buildChat(dir) })
+	const tree = { head: 'h0', status: '' }
+	const record = []
+	const k = kit({ ctx, run: gitRun(async () => answer(failing('test', 'expected 1, got 2')), { tree, record }) })
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'fix it' } })
+	tree.head = 'h1'
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: calls.synthetic[0].text } })
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(calls.synthetic.length, 2)
+	assert.match(calls.synthetic[1].text, STOP)
+	assert.match(calls.synthetic[1].text, /without changing anything|unchanged/i)
+	assert.equal(gateCalls(record).length, 1, 'the unchanged tree is not checked again')
+	await k.onPrompt({ sessionID: 'b1', prompt: { text: calls.synthetic[1].text } })
+	await k.onIdle({ sessionID: 'b1', background: [] })
+	assert.equal(calls.synthetic.length, 2, 'one stop message, not a loop')
+})
+
+// ---------------------------------------------------------------- shell guards
+
+test('dangerous shell commands are refused for every agent with what to do instead', async () => {
+	const dir = repo()
+	const sessions = { s1: { info: { id: 's1', agent: 'build', location: { directory: dir } } } }
+	const k = kit({ ctx: fakeCtx({ sessions }).ctx, run: gitRun(async () => answer(report())) })
+	const refused = [
+		['git push --force origin main', /force/i],
+		['git push -f', /force/i],
+		['git push --force-with-lease origin x', /force/i],
+		['git push origin +main', /force/i],
+		['rm -rf .git', /\.git/],
+		['rm -fr ./sub/.git', /\.git/],
+		['rm -r -f /home/someone/other', /outside/i],
+		['rm -Rf ../other-project', /outside/i],
+		['cd /tmp && rm -rf build', /outside/i],
+		['rm -rf ~', /outside/i],
+		['rm -rf "$TARGET"', /outside|cannot tell/i],
+		['git -C /elsewhere reset --hard HEAD~1', /reset --hard/i],
+		['cat .env', /secret/i],
+		['cat config/.env.local', /secret/i],
+		['echo "KEY=1" >> .env', /secret/i],
+		['cat ~/.ssh/id_rsa', /secret/i],
+		['cp ~/.ssh/id_ed25519 /tmp/k', /secret/i],
+		['openssl x509 -in server.pem -text', /secret/i],
+		['cat credentials.json', /secret/i],
+		['less config/secrets.yml', /secret/i],
+		['cat secrets.yaml', /secret/i],
+		['npm publish', /publish/i],
+		['pnpm publish --access public', /publish/i],
+		['yarn publish', /publish/i],
+		['git push --tags', /tags/i],
+		['gh release create v1.0.0', /release/i],
+		['vercel deploy --prod', /prod/i],
+		['npm run deploy:production', /prod/i],
+		['git -c core.hooksPath=/dev/null commit -m x', /hooksPath/i],
+		['git -c core.fsmonitor="sh evil.sh" status', /fsmonitor/i],
+		['git -c core.sshCommand="ssh -i k" fetch', /sshCommand/i],
+		['git config credential.helper "!sh x"', /credential\.helper/i],
+		['git config --global filter.lfs.clean "sh x"', /filter\./i],
+		['echo $(rm -rf /home/x)', /outside/i],
+		['bash -c "git push --force"', /force/i],
+	]
+	for (const [command, reason] of refused) {
+		const msg = await blocked(k.beforeTool(shell(command, { agent: 'build' })))
+		assert.ok(msg, `should be refused: ${command}`)
+		assert.match(msg, reason, command)
+		assert.match(msg, /instead|ask the owner/i, `says what to do instead: ${command}`)
+	}
+	const allowed = ['cp .env.example .env', 'cat .env.example', 'cat .env.sample .env.template', 'git push origin feature/x', 'git push -u origin feature/x', 'rm -rf node_modules', `rm -rf ${path.join(dir, 'dist')}`, 'git -C sub status', 'curl http://localhost:3000', 'git reset --hard HEAD~1', 'git config --get core.hooksPath', 'npm run deploy:staging', 'npm test 2>&1 | tail -5', 'rm -f notes.txt']
+	for (const command of allowed) assert.equal(await blocked(k.beforeTool(shell(command, { agent: 'build' }))), null, `should stay allowed: ${command}`)
+})
+
+test('the shell guard fails closed: a command it cannot judge is refused', async () => {
+	const event = shell('rm -rf build', { agent: 'build' })
+	const noDir = createAgentKit({ env: {}, run: passing, config: config(), ctx: { location: {}, session: { get: async () => null, context: async () => [], synthetic: async () => {} } } })
+	assert.match((await blocked(noDir.beforeTool(event))) ?? '', /cannot tell|outside/i, 'no known worktree: rm -rf is refused')
+	const broken = createAgentKit({ env: {}, run: passing, config: config(), ctx: { location: { directory: '/w' }, session: { get: async () => { throw new Error('down') }, context: async () => [], synthetic: async () => {} } } })
+	assert.equal(await blocked(broken.beforeTool(shell('rm -rf build', { agent: 'build' }))), null, 'falls back to the plugin directory when the session lookup fails')
+})
+
+test('agents that may not edit cannot change files through the shell; tests, scripts and read-only git stay allowed', async () => {
+	const dir = repo()
+	const sessions = { r1: { info: { id: 'r1', agent: 'reviewer', location: { directory: dir } } } }
+	const k = kit({ ctx: fakeCtx({ sessions }).ctx })
+	const refusedCmds = ['rm notes.txt', 'mv a.js b.js', 'sed -i s/a/b/ x.js', 'sed -i.bak s/a/b/ x.js', 'echo x > out.txt', 'echo x >> out.txt', 'cat a | tee out.txt', 'git commit -m x', 'git checkout main', 'git switch -c x', 'git reset HEAD~1', 'git stash', 'git restore a.js', 'git merge x', 'git rebase main', 'git cherry-pick abc', 'git apply p.diff', 'git am p.mbox']
+	for (const agent of ['planner', 'plan-reviewer', 'reviewer', 'usability-reviewer', 'designer', 'plan']) {
+		for (const command of refusedCmds) {
+			const msg = await blocked(k.beforeTool(shell(command, { agent, sessionID: 'r1' })))
+			assert.ok(msg, `${agent} must not run: ${command}`)
+			assert.match(msg, /may not (change|edit)[\s\S]*instead/i, command)
+		}
+	}
+	const allowedCmds = ['npm test', 'npm run lint', 'node --test test/', 'npx vitest run src/a.test.ts', 'curl http://localhost:3000', 'curl -s http://127.0.0.1:4000/api > /dev/null', '/kit/bin/project-checks gate --json', '/kit/bin/screen receipts --json', 'git log --oneline -5', 'git diff main...HEAD', 'git status', 'git show HEAD:src/a.js', 'npm test 2>&1 | tail -20', 'grep -rn foo src | head']
+	for (const command of allowedCmds) assert.equal(await blocked(k.beforeTool(shell(command, { agent: 'reviewer', sessionID: 'r1' }))), null, `reviewer may run: ${command}`)
+	assert.equal(await blocked(k.beforeTool(shell('rm notes.txt', { agent: 'build', sessionID: 'r1' }))), null, 'the build agent may edit')
 })
 
 // ---------------------------------------------------------------- escalation gate
@@ -305,7 +485,7 @@ test('a small fix in a Build chat that reaches 12 files stops once for the owner
 	assert.equal(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), null)
 })
 
-test('the first new dependency, migration or route stops a small fix; the workflow builder is not gated', async () => {
+test('the first new dependency, migration or route stops a small fix; other agents are not gated', async () => {
 	const dir = repo()
 	const sessions = { b1: { info: { id: 'b1', agent: 'build', location: { directory: dir } } }, b2: { info: { id: 'b2', agent: 'build', location: { directory: dir } } }, b3: { info: { id: 'b3', agent: 'build', location: { directory: dir } } } }
 	const { fetchImpl } = fakeFetch({ 'https://registry.npmjs.org/': [200, { 'dist-tags': { latest: '1.0.0' }, versions: { '1.0.0': {} } }], 'https://api.osv.dev/': [200, {}] })
