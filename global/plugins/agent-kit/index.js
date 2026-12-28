@@ -9,6 +9,8 @@
 //   - push gate: git push / gh pr create run only after `project-checks gate` passes (no model call)
 //   - done gate: a Build chat that changed files is checked before it goes idle (one continuation
 //     per turn), and stops a stuck loop by sending the agent to the owner
+//   - owner's words: a Plan chat's plan that misses an exact value from the owner's request is
+//     sent back once to add it
 //   - escalation gate: a "small fix" that grows past a threshold stops once for the owner's choice
 // Dependency-free: node built-ins only. A hook's own failure never stops a prompt; the shell
 // guards fail closed.
@@ -199,6 +201,19 @@ export function findPlan(messages) {
 	if (open && !/^(none|-?\s*none\.?|n\/a)$/i.test(open)) return { error: 'the plan still has open questions; answer them first' }
 	if (!goal) return { error: "the owner's request could not be found in this chat" }
 	return { goal, plan: text, hash: crypto.createHash('sha256').update(text).digest('hex') }
+}
+
+const QUOTED = [/"([^"\n]+)"/g, /“([^”\n]+)”/g, /(?<!\w)'([^'\n]+)'(?!\w)/g, /(?<!\w)‘([^’\n]+)’(?!\w)/g, /`([^`\n]+)`/g]
+const UNIT = 'px|pt|em|rem|vh|vw|ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|days?|weeks?|months?|years?|b|bytes?|kb|mb|gb|tb|kib|mib|gib|mm|cm|m|km|g|kg|fps|hz|dpi|chars?|characters?'
+const MEASURE = new RegExp(`(?<![\\w.])\\d+(?:[.,]\\d+)?(?:\\s?%|\\s?(?:${UNIT})\\b)`, 'gi')
+
+// The exact values in the owner's words, in the order written: text in "double quotes",
+// 'single quotes' or `backticks`, and numbers with a unit or %. An apostrophe (don't) is no quote.
+export function ownerValues(text) {
+	const found = []
+	for (const pattern of QUOTED) for (const m of String(text ?? '').matchAll(pattern)) found.push({ at: m.index, value: m[1].trim() })
+	for (const m of String(text ?? '').matchAll(MEASURE)) found.push({ at: m.index, value: m[0] })
+	return [...new Set(found.sort((a, b) => a.at - b.at).map((f) => f.value).filter(Boolean))]
 }
 
 // ---------------------------------------------------------------- the escalation gate's signals
@@ -517,6 +532,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 	const growth = new Map() // sessionID -> { files:Set, fired, lifted, reason }
 	const doneGates = new Map() // sessionID -> the done gate's state, see doneState
 	const green = new Set() // tree keys known to pass project-checks gate
+	const wordsChecked = new Set() // `${sessionID}\n${planHash}` already checked for the owner's words
 
 	const unwrap = (r) => r?.data ?? r
 	async function sessionInfo(sessionID) {
@@ -784,12 +800,26 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 		await say(sessionID, `done gate: ${result.text}\n${dirty}${note ? `${note}\n` : ''}Fix this before you finish, or tell the owner what blocks you.`)
 	}
 
+	// ---- the owner's words
+	async function ownerWordsCheck(sessionID) {
+		const found = findPlan(await messages(sessionID))
+		if (found.error) return
+		const key = `${sessionID}\n${found.hash}`
+		if (wordsChecked.has(key)) return
+		wordsChecked.add(key)
+		const missing = ownerValues(found.goal).filter((value) => !found.plan.includes(value))
+		if (!missing.length) return
+		log('owner-words', { sessionID, missing: missing.length })
+		await say(sessionID, `owner's words: the owner's first message gives exact values that this plan does not contain verbatim:\n${missing.map((v) => `- ${v}`).join('\n')}\nFor each, add it to the plan's acceptance checks verbatim, character for character, or name it under Out of scope with the reason. Then show the revised plan.`)
+	}
+
 	async function onIdle(event) {
 		try {
 			const { sessionID, background } = event
 			if (background?.length) return
 			const info = await sessionInfo(sessionID)
 			if (!info || info.parentID) return
+			if (info.agent === 'plan') await ownerWordsCheck(sessionID)
 			if (info.agent === 'build') await doneGate(sessionID, info)
 		} catch (err) {
 			log('idle-hook-error', { error: err.message })

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createAgentKit, parseInstalls, externalHosts, findPlan, DEFAULTS } from '../global/plugins/agent-kit/index.js'
+import { createAgentKit, parseInstalls, externalHosts, findPlan, ownerValues, DEFAULTS } from '../global/plugins/agent-kit/index.js'
 
 // ---------------------------------------------------------------- fakes
 
@@ -468,6 +468,47 @@ test('agents that may not edit cannot change files through the shell; tests, scr
 	const allowedCmds = ['npm test', 'npm run lint', 'node --test test/', 'npx vitest run src/a.test.ts', 'curl http://localhost:3000', 'curl -s http://127.0.0.1:4000/api > /dev/null', '/kit/bin/project-checks gate --json', '/kit/bin/screen receipts --json', 'git log --oneline -5', 'git diff main...HEAD', 'git status', 'git show HEAD:src/a.js', 'npm test 2>&1 | tail -20', 'grep -rn foo src | head']
 	for (const command of allowedCmds) assert.equal(await blocked(k.beforeTool(shell(command, { agent: 'reviewer', sessionID: 'r1' }))), null, `reviewer may run: ${command}`)
 	assert.equal(await blocked(k.beforeTool(shell('rm notes.txt', { agent: 'build', sessionID: 'r1' }))), null, 'the build agent may edit')
+})
+
+// ---------------------------------------------------------------- owner's words
+
+test("the owner's exact values are read from quotes, backticks and numbers with a unit or %", () => {
+	const values = ownerValues(`Add a "Dark mode" toggle with the 'Ctrl+D' shortcut and \`theme=dark\` in the URL. Don't change the owner's header. Keep it under 375px, 30% opacity and 2.5 seconds; there are 3 pages.`)
+	assert.deepEqual(values, ['Dark mode', 'Ctrl+D', 'theme=dark', '375px', '30%', '2.5 seconds'])
+})
+
+const ASK = 'Add a "Dark mode" toggle, at most 375px wide, with `theme=dark` in the URL'
+
+function ownerChat(planText) {
+	return { p1: { info: { id: 'p1', agent: 'plan', location: { directory: '/work/app' } }, messages: [{ type: 'user', text: ASK }, { type: 'assistant', text: planText }] } }
+}
+
+test("a Plan chat whose plan misses the owner's exact values gets one message per plan listing them", async () => {
+	const planText = '## Need\nA dark mode.\n\n## Acceptance checks\n- A1: a toggle named "Dark mode" switches the theme\n\n## Steps\n1. Add it.\n\n## Out of scope\nThemes.\n'
+	const { ctx, calls } = fakeCtx({ sessions: ownerChat(planText) })
+	const k = kit({ ctx })
+	await k.onIdle({ sessionID: 'p1', background: [] })
+	assert.equal(calls.synthetic.length, 1)
+	const text = calls.synthetic[0].text
+	assert.match(text, /375px/)
+	assert.match(text, /theme=dark/)
+	assert.doesNotMatch(text, /- "?Dark mode/, 'a value in the plan is not listed')
+	assert.match(text, /acceptance checks[\s\S]*verbatim|verbatim[\s\S]*acceptance checks/i)
+	assert.match(text, /Out of scope[\s\S]*reason/i)
+	await k.onIdle({ sessionID: 'p1', background: [] })
+	assert.equal(calls.synthetic.length, 1, 'once per plan')
+})
+
+test("no owner's-words message when every exact value is in the plan, or in a Build chat", async () => {
+	const planText = '## Need\nA dark mode.\n\n## Acceptance checks\n- A1: a toggle named "Dark mode"\n- A2: at most 375px wide\n\n## Steps\n1. Add it.\n\n## Out of scope\n- `theme=dark` in the URL: the owner asked for it but routing is another task.\n'
+	const { ctx, calls } = fakeCtx({ sessions: ownerChat(planText) })
+	await kit({ ctx }).onIdle({ sessionID: 'p1', background: [] })
+	assert.equal(calls.synthetic.length, 0)
+	const other = ownerChat('## Need\nx\n\n## Acceptance checks\n- none\n\n## Steps\n1. x\n')
+	other.p1.info.agent = 'build'
+	const second = fakeCtx({ sessions: other })
+	await kit({ ctx: second.ctx, run: gitRun(async () => answer(report())) }).onIdle({ sessionID: 'p1', background: [] })
+	assert.equal(second.calls.synthetic.length, 0)
 })
 
 // ---------------------------------------------------------------- escalation gate
