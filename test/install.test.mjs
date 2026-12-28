@@ -154,6 +154,9 @@ test('the slash commands /review, /usability, /plan-review, /lessons and /learn 
 test('the protected-checks module is installed next to the project-checks tool that imports it', () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
+	const settings = JSON.parse(read(p.pluginConfig))
+	assert.ok(fs.existsSync(settings.projectChecks), 'the tool the plugin runs is installed')
+	assert.ok(fs.statSync(p.projectChecksTool).mode & 0o111, 'the wrapper agents run is executable')
 	assert.equal(read(path.join(p.kitHome, 'bin', 'check-guard.mjs')), fs.readFileSync(new URL('../bin/check-guard.mjs', import.meta.url), 'utf8'))
 })
 

@@ -126,7 +126,7 @@ The `designer` subagent is used only when the owner asks for a design: it design
 - **Stuck-loop stop.** The same failure three times, two failures alternating, or "done" again with nothing changed ends the extra turns; the agent is told to stop and ask the owner with real options.
 - **Shell guards.** Force pushes, `rm -rf` on `.git` or outside the worktree, reading or writing secret files, publishing or deploying to production, and git settings that run commands or skip hooks are refused for every agent. Agents that may not edit cannot change files through the shell either.
 - **Owner's words.** When a Plan chat shows a plan, every exact value in the owner's first message (quoted text, numbers with a unit) must appear in the plan verbatim, or be named as out of scope with a reason.
-- **Escalation gate.** In a Build chat, a fix that reaches 12 changed files, or adds its first dependency, migration or route, stops once and asks the owner: switch to Plan, or say "keep going". Half of the fix commits in past repositories touched 5 files or fewer, and three quarters 11 or fewer.
+- **Escalation gate.** In a Build chat, a fix that reaches 12 changed files, or adds its first dependency, migration or route, stops once and asks the owner: switch to Plan, or say "keep going". Half of the fix commits in past repositories touched 5 files or fewer, and three quarters 11 or fewer. It does not apply when the chat carries out a plan the owner approved after it was written: their own message saying "build" (as the whole first line), "doit" or "keep going", or their answer on a question card. Agent text never counts. While it waits, the status report and question cards still go through.
 
 Its log is `~/.config/opencode/agent-kit/plugin.log`.
 

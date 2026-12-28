@@ -106,6 +106,7 @@ export function desiredFiles(p) {
 		...tool('rules', 'owner rules tool'),
 		...tool('lessons', 'candidate lessons tool'),
 		...tool('screen', 'screen tool (a browser driven by visible text)'),
+		...tool('project-checks', "project-checks tool (the project's own scripts: first-use analysis, gates, fails-before, start and stop)"),
 		...tool('promote-learnings', 'promote-learnings gate'),
 		{ target: path.join(p.kitHome, 'bin', 'check-guard.mjs'), content: render('bin/check-guard.mjs'), what: 'protected-checks guard (module of the project-checks tool)' },
 		{ target: path.join(p.kitHome, 'bin', 'prices.mjs'), content: render('bin/prices.mjs'), what: 'list prices for token usage' },
