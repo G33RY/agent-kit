@@ -1,6 +1,6 @@
 # Global rules
 
-The theory core, for every session. The owner rules loaded after it win where they conflict, except tier 4. Change this file only with the owner's explicit OK on the exact diff.
+The Principles, for every session. The owner rules loaded after them win where they conflict, except tier 4. Change this file only with the owner's explicit OK on the exact diff.
 
 ## Working with the owner
 
@@ -56,9 +56,3 @@ Code a newcomer can trust and follow cold.
 
 - When the owner states a standing rule or correction ("always", "never", "from now on"), save it in the same turn with `{{RULES}} add` (options: `{{RULES}} help`) and quote the line it prints. An instruction for the current task only is not a rule.
 - Never edit this file or the owner rules files by hand. A lesson you draw yourself is a candidate, never a rule: report it.
-
-## This machine
-
-- Never factor estimated development time or effort into recommendations, plans, or decisions. Do not avoid, downscope, or discourage an approach because it "would take too long" or "is a lot of work" — evaluate options on correctness, quality, and fit only, and let the user decide about scope or effort tradeoffs.
-- This machine runs many agents at once. Never kill processes by pattern or name (`pkill -f`, `pkill`, `killall`, `gradlew --stop`/`gradle --stop`): a pattern matches other agents and their builds. Stop only processes you started yourself, by the PID you recorded when you started them.
-- Wait by ending your turn. Start a long job in the background with a tool that wakes you when it completes; for anything else (a job already running, a remote mission, a server), use a wait or timer tool if you have one. Keep going on other work meanwhile, and end the turn when none is left. A `sleep` inside a command is only for short settling, 30 seconds at most in total.
