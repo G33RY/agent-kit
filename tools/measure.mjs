@@ -10,12 +10,12 @@ import { paths, desiredFiles } from '../install.mjs'
 import { render, emptyStore } from '../bin/rules.mjs'
 
 const p = paths()
-const core = desiredFiles(p).find((f) => f.target.endsWith('AGENTS.md'))
+const principles = desiredFiles(p).find((f) => f.target.endsWith('AGENTS.md'))
 const ownerFile = path.join(p.rulesDir, 'owner-rules.md')
 const owner = fs.existsSync(ownerFile) ? fs.readFileSync(ownerFile, 'utf8') : render(emptyStore())
 const block = (file, text) => `Instructions from: ${file}\n${text}`
 const parts = [
-	{ name: 'theory core (AGENTS.md)', text: block(core.target, core.content) },
+	{ name: 'Principles (AGENTS.md)', text: block(principles.target, principles.content) },
 	{ name: 'owner rules (live file)', text: block(ownerFile, owner) },
 ]
 

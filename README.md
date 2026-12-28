@@ -13,15 +13,15 @@ Under the `claude-agent` provider, Claude Code's own `CLAUDE.md`, hooks, setting
 5. Configured `instructions` in list order: **`~/.config/opencode/rules/owner-rules.md`** last
 6. Date/environment, then OpenChamber's session context
 
-OpenChamber's **Settings → Behavior** edits `$OPENCODE_CONFIG_DIR` or `~/.config/opencode/AGENTS.md` (`/api/behavior/agents-md` in `lib/opencode/routes.js`). The kit installs the theory core there, so the page and the loaded file are the same file. Creating it switches off the `~/.claude/CLAUDE.md` fallback for OpenCode sessions.
+OpenChamber's **Settings → Behavior** edits `$OPENCODE_CONFIG_DIR` or `~/.config/opencode/AGENTS.md` (`/api/behavior/agents-md` in `lib/opencode/routes.js`). The kit installs the Principles there, so the page and the loaded file are the same file. Creating it switches off the `~/.claude/CLAUDE.md` fallback for OpenCode sessions.
 
-`~/.claude/AGENTS.md` (behind the `CLAUDE.md` symlink) is **left untouched**. Plain Claude Code (`claude -p`) still reads it, so the kit cannot leak into those runs. Its four rules are copied word for word into the core.
+`~/.claude/AGENTS.md` (behind the `CLAUDE.md` symlink) is **left untouched**. Plain Claude Code (`claude -p`) still reads it, so the kit cannot leak into those runs. Its four rules are copied word for word into the Principles.
 
 ## Layout
 
 | Path | Installed to | Role |
 |---|---|---|
-| `global/AGENTS.md` | `~/.config/opencode/AGENTS.md` | Theory core: always on, owner-approved changes only |
+| `global/AGENTS.md` | `~/.config/opencode/AGENTS.md` | Principles: always on, owner-approved changes only |
 | `global/commands/learn.md` | `~/.config/opencode/commands/learn.md` | `/learn <rule>`: runs `rules-keeper` as a background child, so a Plan session stays in Plan |
 | `global/agents/rules-keeper.md` | `~/.config/opencode/agents/rules-keeper.md` | Subagent (`standard` tier): every tool denied except the rules tool |
 | `global/agents/*.md` | `~/.config/opencode/agents/` | The chat agents and the role agents, below; rendered with the owner's tiers and role rules |
@@ -55,7 +55,7 @@ The installer records every file it writes, with a hash, in `~/.config/opencode/
 - In `opencode.json` it adds these entries, and `uninstall` removes exactly those:
   - `instructions` for the system rules and then the owner rules. These two always go after any entries of the owner's own, so the owner rules load last.
   - A shell `allow` for the rules tool, so `/learn` also runs in `plan` sessions.
-  - Edit `deny` rules for the theory core, the kit's home (the gate and its fixed test set), the system rules and the learning log. See [Self-learning](#self-learning-the-promote-learnings-gate).
+  - Edit `deny` rules for the Principles, the kit's home (the gate and its fixed test set), the system rules and the learning log. See [Self-learning](#self-learning-the-promote-learnings-gate).
   - `webfetch` and `websearch` denied for every agent; only the `web` helper allows them.
   - `default_agent: plan`, only when the owner has not chosen a default agent.
 - In OpenChamber, when it runs (its address comes from `AGENT_KIT_OPENCHAMBER_URL`, or from the environment OpenChamber gives its sessions), it turns off auto-approval for workflows that agents start, through `PUT /api/config/settings`. It records the previous value, and `uninstall` puts it back.
@@ -118,7 +118,7 @@ Its log is `~/.config/opencode/agent-kit/plugin.log`.
 - **Roles.** A rule is for every agent (`all`, the default) or for one role: `planner`, `builder`, `reviewer`, `usability-reviewer` or `research`, read from the owner's words. Role rules go into that role's agent prompts (Plan gets the planner's, Build the builder's), within 1,500 characters per role, and the rules tool re-renders the prompts at once. For `reviewer` and `usability-reviewer` they also become checklist lines in `feature.js`, which every review must answer by id, with evidence. Code asks once more for a skipped line, then counts it as blocking.
 - **Export, import, backups.** `/learn export` writes the owner rules and the kept lessons to one JSON file, refused inside a git repository, because learnings never go into a repository. `/learn import <file>` merges one: the later change of each rule wins, and a newer local change is never overwritten. Every change keeps a dated backup of the store (the last 30).
 
-The system's own lessons are only candidates until the gate below keeps them. Core changes need the owner's OK on the exact diff, through `theory-editor`.
+The system's own lessons are only candidates until the gate below keeps them. Changes to the Principles need the owner's OK on the exact diff, through `principles-editor`.
 
 ## Role agents and the feature workflow
 
@@ -131,7 +131,7 @@ The system's own lessons are only candidates until the gate below keeps them. Co
 | `rules-keeper` | subagent | everything denied except the rules tool | `/learn` |
 | `usability-reviewer` | subagent | edit denied | Uses the running app as a first-time user through the screen tool, at 1440 and 375 wide |
 | `case-writer` | subagent | everything denied | Writes the gate's replay of a failure, without seeing the lesson |
-| `theory-editor` | subagent | everything denied except reading, questions, and editing the core | The only agent that may change the theory core, after the owner's OK on the exact diff |
+| `principles-editor` | subagent | everything denied except reading, questions, and editing the Principles | The only agent that may change the Principles, after the owner's OK on the exact diff |
 
 `templates/openchamber/workflows/feature.js` is the process spine. It runs Plan, then Decide (an `ask()` card when the planner challenges or has questions; the owner's answers are binding), then Build, then Verify. Verify is a separate agent that runs `./dev-env check` and `./dev-env build`, and a failure goes back to the builder, up to `maxBuildRounds`. When check and build pass, Verify starts the app with `./dev-env start && ./dev-env ready` and leaves it running. Review then runs three reviewers in parallel on the running app: security and privacy, risk, and usability. Blocking findings go back to the builder, up to `maxReviewRounds`, and the app is stopped after review. Then Learn, which writes candidates only. Every step names its agent and model. With a `plan` argument (a plan settled in a Plan chat, passed by the build trigger) the run starts at Build.
 
@@ -159,7 +159,7 @@ There are three kinds of learning, each with its own writer and file:
 |---|---|---|---|
 | Owner rules | `rules-keeper`, via the rules tool | None: they apply at once | `rules/owner-rules.md` (loads last) |
 | System rules | The gate script only | A replay of the triggering failure, then the fixed test set | `rules/system-rules.md` |
-| Theory core | `theory-editor` only | The owner's OK on the exact diff | `AGENTS.md` |
+| Principles | `principles-editor` only | The owner's OK on the exact diff | `AGENTS.md` |
 
 The Learn phase writes **candidates** only (`learning/candidates.jsonl`). `promote-learnings run` judges each pending candidate:
 
@@ -174,7 +174,7 @@ The fixed set has 15 probes taken from known agent failures and a mirrored plann
 
 **Kept out of the improver's reach:**
 - The lesson writer can run only the lessons tool.
-- No agent may edit the core (except `theory-editor`), the kit's home, the system rules or the learning log. These are global edit-deny rules; an agent's own rules come last, so only `theory-editor`'s allow overrides them.
+- No agent may edit the Principles (except `principles-editor`), the kit's home, the system rules or the learning log. These are global edit-deny rules; an agent's own rules come last, so only `principles-editor`'s allow overrides them.
 - Shell could get around edit rules, so the gate also checks its own code, the fixed set and `case-writer` against the installer's hashes, before and after every run. It refuses to run, and records nothing, if they differ.
 
 Commands:

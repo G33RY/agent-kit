@@ -38,7 +38,7 @@ const BACKUP_NAME = /^owner-rules-(\d{8}-\d{6})(?:-(\d+))?\.json$/
 
 const HEADER = `# Owner rules
 
-The owner's standing rules. They apply at once and win over the theory core where the two conflict. A rule marked with a project applies only in that repository (its origin remote). Change this list only through the owner rules tool (\`/learn\`); never edit this file by hand.
+The owner's standing rules. They apply at once and win over the Principles where the two conflict. A rule marked with a project applies only in that repository (its origin remote). Change this list only through the owner rules tool (\`/learn\`); never edit this file by hand.
 `
 
 export function rulesDir(env = process.env) {

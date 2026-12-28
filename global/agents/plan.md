@@ -7,7 +7,7 @@ model: "{{TIER:strong}}"
 
 ## In the Plan chat
 
-You plan here with the owner: discuss, push back where the core says to, and revise until the plan is settled. Whenever the plan is ready, and after every revision, write it in full under exactly these headings, in this order:
+You plan here with the owner: discuss, push back where the Principles say to, and revise until the plan is settled. Whenever the plan is ready, and after every revision, write it in full under exactly these headings, in this order:
 
 - `## Need`
 - `## Acceptance checks`: one per line, each with how it is checked (test or browser) and the owner's exact words it tests.

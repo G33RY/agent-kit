@@ -37,7 +37,7 @@ const AGENTS = [
 	['rules-keeper', 'rules-keeper agent (the only agent /learn runs as)'],
 	['lesson-scribe', 'lesson-scribe agent (writes candidate lessons only)'],
 	['case-writer', 'case-writer agent (writes replay probes for the gate; no tools)'],
-	['theory-editor', 'theory-editor agent (the only agent that may edit the theory core)'],
+	['principles-editor', 'principles-editor agent (the only agent that may edit the Principles)'],
 ]
 
 export function paths(home = os.homedir(), configDir) {
@@ -56,7 +56,7 @@ export function paths(home = os.homedir(), configDir) {
 		astGrep: path.join(kitHome, 'node_modules', '.bin', 'ast-grep'),
 		plugin: path.join(oc, 'plugins', 'agent-kit', 'index.js'),
 		pluginConfig: path.join(kitHome, 'plugin.json'),
-		core: path.join(oc, 'AGENTS.md'),
+		principles: path.join(oc, 'AGENTS.md'),
 		systemRules: path.join(oc, 'rules', 'system-rules.md'),
 		learning: path.join(oc, 'learning'),
 		tiers: path.join(kitHome, 'tiers.json'),
@@ -88,7 +88,7 @@ export function desiredFiles(p) {
 	]
 	const { reviewerTier, ...settings } = PLUGIN_SETTINGS
 	return [
-		{ target: p.core, content: render('global/AGENTS.md'), what: 'theory core (the one global file; OpenChamber Settings → Behavior edits it)' },
+		{ target: p.principles, content: render('global/AGENTS.md'), what: 'Principles (the one global file; OpenChamber Settings → Behavior edits it)' },
 		{ target: path.join(p.oc, 'commands', 'learn.md'), content: render('global/commands/learn.md'), what: '/learn command' },
 		...AGENTS.map(agent),
 		{ target: p.plugin, content: render('global/plugins/agent-kit/index.js'), what: 'agent-kit plugin (package check, web guard, explore nudge, build trigger, push, done and escalation gates)' },
@@ -110,9 +110,9 @@ export function desiredConfig(p) {
 		instructions: [p.systemRules, path.join(p.rulesDir, 'owner-rules.md')],
 		permissions: [
 			{ action: 'shell', resource: `${p.rulesTool} *`, effect: 'allow' },
-			// Only the theory-editor agent (its own rule comes later and wins) may edit the core;
+			// Only the principles-editor agent (its own rule comes later and wins) may edit the Principles;
 			// no agent may edit the gate, its fixed set, the system rules or the learning log.
-			{ action: 'edit', resource: p.core, effect: 'deny' },
+			{ action: 'edit', resource: p.principles, effect: 'deny' },
 			{ action: 'edit', resource: `${p.kitHome}/*`, effect: 'deny' },
 			{ action: 'edit', resource: p.systemRules, effect: 'deny' },
 			{ action: 'edit', resource: `${p.learning}/*`, effect: 'deny' },
@@ -250,7 +250,7 @@ function describe(steps, p) {
 		if (s.kind === 'deps') line(Object.entries(DEPS).map(([n, v]) => `${n} ${v}`).join(', '))
 		if (s.kind === 'workflow') line("feature.js rendered with the owner's tiers and checklists")
 	}
-	const global = fs.existsSync(p.core) ? p.core : fs.existsSync(p.claudeFallback) ? `${p.claudeFallback} (fallback)` : 'none'
+	const global = fs.existsSync(p.principles) ? p.principles : fs.existsSync(p.claudeFallback) ? `${p.claudeFallback} (fallback)` : 'none'
 	out.push(`OpenCode's global file now: ${global}`)
 	return out.join('\n')
 }

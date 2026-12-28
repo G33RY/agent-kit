@@ -18,13 +18,13 @@ function sandbox({ agents, config } = {}) {
 const quiet = { log: () => {}, deps: false }
 const original = `${JSON.stringify({ websearch: { provider: 'random' } }, null, 2)}\n`
 
-test('apply installs the core, /learn, the rules tool, an empty live rules file and the config entries', () => {
+test('apply installs the Principles, /learn, the rules tool, an empty live rules file and the config entries', () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
-	const core = fs.readFileSync(path.join(p.oc, 'AGENTS.md'), 'utf8')
-	assert.match(core, /^# Global rules/)
-	assert.ok(core.includes(`${p.rulesTool} add`), 'tool path rendered')
-	assert.doesNotMatch(core, /\{\{RULES\}\}/)
+	const principles = fs.readFileSync(path.join(p.oc, 'AGENTS.md'), 'utf8')
+	assert.match(principles, /^# Global rules/)
+	assert.ok(principles.includes(`${p.rulesTool} add`), 'tool path rendered')
+	assert.doesNotMatch(principles, /\{\{RULES\}\}/)
 	assert.ok(fs.existsSync(path.join(p.oc, 'commands', 'learn.md')))
 	assert.match(fs.readFileSync(path.join(p.rulesDir, 'owner-rules.md'), 'utf8'), /# Owner rules/)
 	const cfg = JSON.parse(fs.readFileSync(p.config, 'utf8'))
@@ -116,17 +116,17 @@ test('owner rules load last even after the owner adds instructions of their own'
 	assert.deepEqual(JSON.parse(fs.readFileSync(p.config, 'utf8')).instructions, ['/home/someone/mine.md', p.systemRules, path.join(p.rulesDir, 'owner-rules.md')])
 })
 
-test('only the theory-editor may edit the core; no agent may edit the gate, its tests, the system rules or the learning log', () => {
+test('only the principles-editor may edit the Principles; no agent may edit the gate, its tests, the system rules or the learning log', () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
 	const cfg = JSON.parse(fs.readFileSync(p.config, 'utf8'))
 	const denied = cfg.permissions.filter((r) => r.action === 'edit' && r.effect === 'deny').map((r) => r.resource)
-	assert.deepEqual(denied, [p.core, `${p.kitHome}/*`, p.systemRules, `${p.learning}/*`])
+	assert.deepEqual(denied, [p.principles, `${p.kitHome}/*`, p.systemRules, `${p.learning}/*`])
 	for (const f of ['bin/promote-learnings.mjs', 'gate/fixed-cases.json']) assert.ok(fs.existsSync(path.join(p.kitHome, f)), f)
-	const editor = fs.readFileSync(path.join(p.oc, 'agents', 'theory-editor.md'), 'utf8')
-	assert.match(editor, new RegExp(`action: edit\\n    resource: "${p.core}"\\n    effect: allow`))
-	for (const name of fs.readdirSync(path.join(p.oc, 'agents')).filter((n) => n !== 'theory-editor.md')) {
-		assert.doesNotMatch(fs.readFileSync(path.join(p.oc, 'agents', name), 'utf8'), /effect: allow[\s\S]*AGENTS\.md|AGENTS\.md"\n    effect: allow/, `${name} must not allow editing the core`)
+	const editor = fs.readFileSync(path.join(p.oc, 'agents', 'principles-editor.md'), 'utf8')
+	assert.match(editor, new RegExp(`action: edit\\n    resource: "${p.principles}"\\n    effect: allow`))
+	for (const name of fs.readdirSync(path.join(p.oc, 'agents')).filter((n) => n !== 'principles-editor.md')) {
+		assert.doesNotMatch(fs.readFileSync(path.join(p.oc, 'agents', name), 'utf8'), /effect: allow[\s\S]*AGENTS\.md|AGENTS\.md"\n    effect: allow/, `${name} must not allow editing the Principles`)
 	}
 	assert.doesNotMatch(editor, /\{\{/)
 })
@@ -143,7 +143,7 @@ test('Plan, Build and Research are the visible agents; Plan carries the planner 
 	assert.match(plan, /`## Need`[\s\S]*`## Acceptance checks`[\s\S]*`## Steps`/)
 	assert.match(agentFile(p, 'build'), /You are the builder[\s\S]*## In the Build chat/)
 	assert.match(agentFile(p, 'research'), /mode: primary/)
-	for (const name of ['planner', 'builder', 'reviewer', 'usability-reviewer', 'lesson-scribe', 'case-writer', 'theory-editor', 'rules-keeper', 'web']) assert.match(agentFile(p, name), /mode: subagent/, name)
+	for (const name of ['planner', 'builder', 'reviewer', 'usability-reviewer', 'lesson-scribe', 'case-writer', 'principles-editor', 'rules-keeper', 'web']) assert.match(agentFile(p, name), /mode: subagent/, name)
 	for (const name of fs.readdirSync(path.join(p.oc, 'agents'))) assert.doesNotMatch(read(path.join(p.oc, 'agents', name)), /\{\{/, `${name} is fully rendered`)
 })
 
