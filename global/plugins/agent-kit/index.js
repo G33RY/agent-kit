@@ -3,7 +3,7 @@
 //     vulnerabilities is blocked with the reason
 //   - web guard: shell commands that reach an outside web address are refused (the web helper reads the web)
 //   - explore nudge: a long run of searches is stopped once and pointed at the explore helper
-//   - shell guards: force pushes, rm -rf of .git or outside the worktree, secret files, publishing,
+//   - shell guards: force pushes, rm -rf of .git or outside the worktree (unless the owner named that path), secret files, publishing,
 //     deploys to production and git config that runs commands are refused for every agent; agents
 //     that may not edit cannot change files through the shell either
 //   - push gate: git push / gh pr create run only after `project-checks gate` passes (no model call)
@@ -42,9 +42,12 @@ const STUCK_REPEATS = 3
 
 // OpenCode's config directory in OpenCode's order, as bin/opencode-config.mjs (installed apart from
 // this plugin, so not importable here); a test holds the two to the same answer.
+export function opencodeConfigDir(env = process.env) {
+	return env.OPENCODE_CONFIG_DIR?.trim() || path.join(env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config'), 'opencode')
+}
+
 export function configPath(env = process.env) {
-	const oc = env.OPENCODE_CONFIG_DIR?.trim() || path.join(env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config'), 'opencode')
-	return env.AGENT_KIT_PLUGIN_CONFIG?.trim() || path.join(oc, 'agent-kit', 'plugin.json')
+	return env.AGENT_KIT_PLUGIN_CONFIG?.trim() || path.join(opencodeConfigDir(env), 'agent-kit', 'plugin.json')
 }
 
 export function loadConfig(env = process.env) {
@@ -212,23 +215,68 @@ export function findPlan(messages) {
 }
 
 // ---------------------------------------------------------------- the owner's approval
-// The one place that decides the owner approved: their own message whose first line is "build",
-// or says "keep going" or "doit"; or their answer on a question card. Agent text never counts,
-// nor the kit's own messages.
+// The one place that decides what the owner said and approved. Only the owner's own messages and
+// their answers on question cards count; agent text never does, nor the kit's own messages.
+
+// What the owner said in a chat, in order: { at, kind: 'message', text } for their messages and
+// { at, kind: 'card', question, choice } for each question they answered on a card.
+export function ownerAnswers(messages) {
+	const out = []
+	;(Array.isArray(messages) ? messages : []).forEach((m, at) => {
+		if (m?.type === 'user') {
+			const text = messageText(m)
+			if (!text.trim().toLowerCase().startsWith(KIT.toLowerCase())) out.push({ at, kind: 'message', text })
+		}
+		if (m?.type !== 'assistant' || !Array.isArray(m.content)) return
+		for (const c of m.content) {
+			if (c?.type !== 'tool' || c.name !== 'question' || c.state?.status !== 'completed') continue
+			const answers = c.state?.metadata?.answers ?? []
+			const questions = c.state?.input?.questions ?? []
+			answers.forEach((chosen, i) => {
+				if (Array.isArray(chosen) && chosen.length) out.push({ at, kind: 'card', question: `${questions[i]?.header ?? ''}\n${questions[i]?.question ?? ''}`, choice: chosen.join('\n') })
+			})
+		}
+	})
+	return out
+}
+
+// The owner's go-ahead on a message: its first line is "build", or it says "keep going" or "doit".
 export function isOwnerApproval(text) {
 	const first = String(text ?? '').trim().split('\n')[0].toLowerCase()
 	if (first.startsWith(KIT.toLowerCase())) return false
 	const words = first.replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim()
 	return words === 'build' || /\b(keep going|doit)\b/.test(words)
 }
-const isCardAnswer = (m) => m?.type === 'assistant' && Array.isArray(m.content) && m.content.some((c) => c?.type === 'tool' && c.name === 'question' && c.state?.status === 'completed' && c.state?.metadata?.answers?.length > 0)
 
-// A settled plan the owner approved after it was written.
+// A settled plan the owner approved after it was written: a go-ahead message or any card answer.
 export function approvedPlan(messages) {
 	const list = Array.isArray(messages) ? messages : []
 	if (findPlan(list).error) return false
 	const at = list.findLastIndex(isPlanMessage)
-	return list.slice(at + 1).some((m) => (m?.type === 'user' && isOwnerApproval(messageText(m))) || isCardAnswer(m))
+	return ownerAnswers(list).some((a) => a.at > at && (a.kind === 'card' || isOwnerApproval(a.text)))
+}
+
+const YES = '(ok(ay)?|yes|yep|sure|go ahead|delete|remove|approve|allow)'
+const SAYS_YES = new RegExp(`\\b${YES}\\b`, 'i')
+const STARTS_YES = new RegExp(`^\\s*${YES}\\b`, 'i')
+const SAYS_NO = /\b(no|not|don'?t|do not|never|keep)\b/i
+const NAMED_PATH = /(?<![\w/~.-])(~(?=\/|$)|\/)[^\s"'`,;()]*/g
+
+// The paths the owner allowed deleting, one entry per OK: their message saying yes and naming the
+// path, or their yes on a card whose question names it. A wildcard or a variable names no path.
+export function ownerDeleteApprovals(messages) {
+	const approvals = []
+	for (const a of ownerAnswers(messages)) {
+		const yes = a.kind === 'message' ? SAYS_YES.test(a.text) && !SAYS_NO.test(a.text) : STARTS_YES.test(a.choice) && !SAYS_NO.test(a.choice)
+		if (!yes) continue
+		const text = a.kind === 'message' ? a.text : `${a.question}\n${a.choice}`
+		for (const [raw] of text.matchAll(NAMED_PATH)) {
+			const named = raw.replace(/[.:!?]+$/, '')
+			if (!named || /[*?[\]{}$`]/.test(named)) continue
+			approvals.push({ key: `${a.at}:${named}`, path: path.resolve(expandHome(named)) })
+		}
+	}
+	return approvals
 }
 
 const QUOTED = [/"([^"\n]+)"/g, /“([^”\n]+)”/g, /(?<!\w)'([^'\n]+)'(?!\w)/g, /(?<!\w)‘([^’\n]+)’(?!\w)/g, /`([^`\n]+)`/g]
@@ -388,10 +436,20 @@ function gitParts(t) {
 
 const refuse = (what, instead) => `${what}. Instead, ${instead}`
 const ASK = 'ask the owner'
+const ASK_TO_DELETE = (target) => `ask the owner on a question card that names the exact path (${target}); their OK allows that one delete`
+
+// Never deleted, even with the owner's OK: /, the home folder, OpenCode's config folder, or
+// anything outside the home folder.
+function neverDeleted(abs) {
+	const home = path.resolve(os.homedir())
+	const configs = [path.join(home, '.config', 'opencode'), opencodeConfigDir()].map((p) => path.resolve(p))
+	return abs === path.sep || abs === home || configs.includes(abs) || !isInside(abs, home)
+}
 
 // Why agent-kit refuses this shell command for any agent, or null. `root` is the session's worktree
-// (null when unknown) and `cwd` the directory the command starts in.
-export function shellGuard(command, { root, cwd }) {
+// (null when unknown) and `cwd` the directory the command starts in. `allowDelete(path)` says
+// whether the owner allowed deleting that exact path outside the worktree.
+export function shellGuard(command, { root, cwd, allowDelete = () => false }) {
 	const roots = root ? realRoots(root) : []
 	let here = cwd ?? root ?? null
 	const where = (p) => {
@@ -427,10 +485,12 @@ export function shellGuard(command, { root, cwd }) {
 			if (recursive && force) {
 				for (const target of t.slice(1).filter((x) => !x.startsWith('-'))) {
 					const abs = where(target)
-					if (!abs || !roots.length) return refuse(`rm -rf ${target} is refused: agent-kit cannot tell where it points (a variable, a brace, or an unknown worktree)`, `write the path out inside this worktree, or ${ASK}`)
-					const segments = abs.split(path.sep)
-					if (segments.includes('.git') || roots.some((r) => abs === r) || segments.some((s) => s.startsWith('.') && /[*?[]/.test(s))) return refuse(`rm -rf ${target} is refused: it would delete .git, the repository's history`, `delete only the files you mean, or ${ASK}`)
-					if (!insideWorktree(abs)) return refuse(`rm -rf ${target} is refused: it is outside this session's worktree (${root})`, `delete only inside the worktree, or ${ASK}`)
+					const segments = abs ? abs.split(path.sep) : []
+					if (abs && (segments.includes('.git') || roots.some((r) => abs === r) || segments.some((s) => s.startsWith('.') && /[*?[]/.test(s)))) return refuse(`rm -rf ${target} is refused: it would delete .git, the repository's history`, `delete only the files you mean, or ${ASK}`)
+					if (abs && roots.length && insideWorktree(abs)) continue
+					if (abs && !neverDeleted(abs) && allowDelete(abs)) continue
+					if (!abs || !roots.length) return refuse(`rm -rf ${target} is refused: agent-kit cannot tell where it points (a variable, a brace, or an unknown worktree)`, `write the path out inside this worktree, or ${ASK_TO_DELETE(target)}`)
+					return refuse(`rm -rf ${target} is refused: it is outside this session's worktree (${root})`, `delete only inside the worktree, or ${ASK_TO_DELETE(target)}`)
 				}
 			}
 		}
@@ -558,6 +618,7 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 	const log = (event, detail) => logger(config())(event, detail)
 	const searches = new Map() // sessionID -> consecutive search calls
 	const growth = new Map() // sessionID -> { files:Set, fired, lifted, reason }
+	const usedDeletes = new Map() // sessionID -> keys of the owner's delete OKs already used (one delete each)
 	const planned = new Map() // sessionID -> whether the chat carries out a plan the owner approved (false is asked again after a new message)
 	const doneGates = new Map() // sessionID -> the done gate's state, see doneState
 	const green = new Set() // tree keys known to pass project-checks gate
@@ -698,7 +759,22 @@ export function createAgentKit({ ctx, env = process.env, fetchImpl = globalThis.
 			const root = info?.location?.directory || ctx.location?.directory || null
 			const workdir = event.input?.workdir
 			const cwd = !workdir ? root : path.isAbsolute(workdir) ? workdir : root ? path.resolve(root, workdir) : null
-			reason = shellGuard(command, { root, cwd }) ?? writeGuard(command, event.agent)
+			const used = usedDeletes.get(event.sessionID) ?? new Set()
+			// A chat that cannot be read holds no OK: only deletes inside the worktree go through.
+			const chat = /\brm\b/.test(command) ? await messages(event.sessionID).catch((err) => (log('delete-approval-lookup-error', { error: err.message }), [])) : []
+			const approvals = ownerDeleteApprovals(chat).filter((a) => !used.has(a.key))
+			const taking = []
+			const allowDelete = (abs) => {
+				const a = approvals.find((x) => x.path === abs && !taking.includes(x))
+				if (a) taking.push(a)
+				return Boolean(a)
+			}
+			reason = shellGuard(command, { root, cwd, allowDelete }) ?? writeGuard(command, event.agent)
+			if (!reason && taking.length) {
+				for (const a of taking) used.add(a.key)
+				usedDeletes.set(event.sessionID, used)
+				log('owner-allowed-delete', { sessionID: event.sessionID, paths: taking.map((a) => a.path) })
+			}
 		} catch (err) {
 			reason = `agent-kit's shell guard could not check this command (${err.message}), so it is refused. Instead, split it into simple commands, or ask the owner.`
 		}
