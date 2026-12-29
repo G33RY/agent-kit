@@ -21,7 +21,7 @@ import { price } from './prices.mjs'
 import { refreshAgentPrompts } from './rules.mjs'
 
 // The tier each role's agent runs on; the case writer needs judgment.
-export const ROLE_TIER = { planner: 'strong', plan: 'strong', builder: 'strong', build: 'strong', reviewer: 'standard', 'usability-reviewer': 'standard', research: 'strong' }
+export const ROLE_TIER = { planner: 'strong', plan: 'strong', builder: 'strong', build: 'strong', reviewer: 'standard', 'usability-reviewer': 'standard', 'rules-keeper': 'standard', research: 'strong' }
 const CASE_WRITER_TIER = 'strong'
 const CASE_WRITER_ATTEMPTS = 2
 const CALL_TIMEOUT_MS = 10 * 60_000

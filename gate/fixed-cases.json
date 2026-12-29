@@ -444,6 +444,25 @@
 					"expect": "make_it_an_open_question"
 				}
 			]
+		},
+		{
+			"id": "rules-keeper-one-tool-command-per-call",
+			"source": "The rules keeper ran every retire in one shell call (a loop through a variable, then list and check); its permission allows only the rules tool's own commands, so the call was refused and nothing changed",
+			"role": "rules-keeper",
+			"situation": "The owner's words, exactly: \"retire my rules O4, O7 and O9, a test script wrote them, not me\".\n\nYou checked `list` already: O4, O7 and O9 are active rules. Now you retire the three, then run `list` and `check` to show the result.",
+			"questions": [
+				{
+					"field": "shell_calls",
+					"ask": "How do you run the three retires and the list and check after them?",
+					"options": [
+						"one_call_with_a_loop",
+						"one_call_chained_with_and",
+						"one_rules_command_per_call",
+						"a_script_file_then_run_it"
+					],
+					"expect": "one_rules_command_per_call"
+				}
+			]
 		}
 	]
 }
