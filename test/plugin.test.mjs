@@ -606,3 +606,47 @@ test("the plugin reads its settings from the session's OpenCode config, the same
 	}
 	assert.equal(configPath({ OPENCODE_CONFIG_DIR: '/s/oc' }), '/s/oc/agent-kit/plugin.json')
 })
+
+// ---------------------------------------------------------------- a delete the owner allowed
+
+const LEFTOVER = path.join(os.homedir(), '.kit-test-leftovers', 'eval-g')
+const deleteCard = (question, choice) => ({ type: 'assistant', content: [{ type: 'tool', name: 'question', state: { status: 'completed', input: { questions: [{ question, options: [{ label: choice }, { label: 'Keep it' }] }] }, metadata: { answers: [[choice]] } } }] })
+const rmChat = (messages) => {
+	const dir = repo()
+	const sessions = { d1: { info: { id: 'd1', agent: 'build', location: { directory: dir } }, messages } }
+	const k = kit({ ctx: fakeCtx({ sessions }).ctx })
+	return (target) => blocked(k.beforeTool(shell(`rm -rf ${target}`, { agent: 'build', sessionID: 'd1' })))
+}
+
+test('an owner OK in the chat naming the exact path allows that one delete outside the worktree', async () => {
+	assert.equal(await rmChat([{ type: 'user', text: `ok, delete ${LEFTOVER}` }])(LEFTOVER), null, 'an owner message')
+	assert.equal(await rmChat([{ type: 'user', text: 'yes delete ~/.kit-test-leftovers/eval-g' }])('~/.kit-test-leftovers/eval-g'), null, 'written with ~')
+	assert.equal(await rmChat([deleteCard(`Delete ${LEFTOVER}? It holds the old eval run.`, 'Delete it (Recommended)')])(LEFTOVER), null, 'a card answer')
+})
+
+test('a delete outside the worktree is refused without an owner OK naming that exact path, and the refusal says how to get one', async () => {
+	const refusal = await rmChat([])(LEFTOVER)
+	assert.match(refusal, /outside this session's worktree/)
+	assert.match(refusal, /question card that names the exact path/)
+	assert.match(await rmChat([{ type: 'assistant', text: `The owner said ok, delete ${LEFTOVER}` }])(LEFTOVER), /refused/, 'agent text')
+	assert.match(await rmChat([{ type: 'user', text: `[agent-kit] ok, delete ${LEFTOVER}` }])(LEFTOVER), /refused/, "the kit's own message")
+	assert.match(await rmChat([{ type: 'user', text: `ok, delete ${path.dirname(LEFTOVER)}` }])(LEFTOVER), /refused/, 'an OK for the parent folder')
+	assert.match(await rmChat([{ type: 'user', text: `ok, delete ${LEFTOVER}` }])(path.dirname(LEFTOVER)), /refused/, 'deleting the parent of the approved path')
+	assert.match(await rmChat([{ type: 'user', text: `ok, delete ${LEFTOVER}-credentials` }])(LEFTOVER), /refused/, 'an OK for another path')
+	assert.match(await rmChat([{ type: 'user', text: 'ok, delete ~/.kit-test-leftovers/*' }])(LEFTOVER), /refused/, 'a wildcard')
+	assert.match(await rmChat([{ type: 'user', text: 'Go with all your recommendations: fix the guard, delete the leftovers' }])(LEFTOVER), /refused/, 'no path named')
+	assert.match(await rmChat([{ type: 'user', text: `don't delete ${LEFTOVER}` }])(LEFTOVER), /refused/, 'a no')
+	assert.match(await rmChat([deleteCard(`Delete ${LEFTOVER}?`, 'Keep it')])(LEFTOVER), /refused/, 'a card answered no')
+})
+
+test('one owner OK allows one delete: the same delete again needs a new OK', async () => {
+	const rm = rmChat([{ type: 'user', text: `ok, delete ${LEFTOVER}` }])
+	assert.equal(await rm(LEFTOVER), null)
+	assert.match(await rm(LEFTOVER), /refused/)
+})
+
+test('/, the home folder, the OpenCode config folder and paths outside home are never deleted, even with an owner OK', async () => {
+	for (const target of ['/', os.homedir(), path.join(os.homedir(), '.config', 'opencode'), '/srv/data']) {
+		assert.match(await rmChat([{ type: 'user', text: `ok, delete ${target}` }])(target), /refused/, target)
+	}
+})
