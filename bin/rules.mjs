@@ -7,17 +7,17 @@
 // Store:   $AGENT_KIT_RULES_DIR/owner-rules.json   (all entries, retired ones too)
 // Live:    $AGENT_KIT_RULES_DIR/owner-rules.md     (active rules for every agent: role "all")
 // Backups: $AGENT_KIT_RULES_DIR/backups/           (the store before each write, newest 30)
-// Default dir: ~/.config/opencode/rules
+// Default dir: <OpenCode's config dir>/rules (see opencode-config.mjs)
 //
 // A rule for one role (planner, builder, ...) is not in the live file: the installer writes
 // it into that role's agent prompt (roleBlock, checklist), so after such a change this tool
 // runs the installer's refresh.
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import { isDeepStrictEqual } from 'node:util'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { learningDir, MAX_LESSON_CHARS } from './lessons.mjs'
+import { opencodeConfigDir } from './opencode-config.mjs'
 import { decisions, keptLessons, renderSystemRules } from './promote-learnings.mjs'
 
 export const SAME_RULE = 0.8 // word-Jaccard at or above this is a duplicate
@@ -42,11 +42,11 @@ The owner's standing rules. They apply at once and win over the Principles where
 `
 
 export function rulesDir(env = process.env) {
-	return env.AGENT_KIT_RULES_DIR?.trim() || path.join(os.homedir(), '.config', 'opencode', 'rules')
+	return env.AGENT_KIT_RULES_DIR?.trim() || path.join(opencodeConfigDir(env), 'rules')
 }
 
 export function manifestPath(env = process.env) {
-	return env.AGENT_KIT_MANIFEST?.trim() || path.join(os.homedir(), '.config', 'opencode', 'agent-kit', 'manifest.json')
+	return env.AGENT_KIT_MANIFEST?.trim() || path.join(opencodeConfigDir(env), 'agent-kit', 'manifest.json')
 }
 
 const files = (dir) => ({

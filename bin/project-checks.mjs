@@ -14,7 +14,7 @@
 // <state>/projects/<key>/, <state> = $AGENT_KIT_STATE_DIR or <kitHome>/state. A check that is
 // missing or did not run is never reported as passed.
 import fs from 'node:fs'
-import os from 'node:os'
+import { opencodeConfigDir } from './opencode-config.mjs'
 import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
@@ -69,8 +69,7 @@ export class CannotRun extends Error {
 
 export function stateDir(env = process.env) {
 	if (env.AGENT_KIT_STATE_DIR?.trim()) return path.resolve(env.AGENT_KIT_STATE_DIR.trim())
-	const oc = env.OPENCODE_CONFIG_DIR?.trim() || path.join(env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config'), 'opencode')
-	return path.join(oc, 'agent-kit', 'state')
+	return path.join(opencodeConfigDir(env), 'agent-kit', 'state')
 }
 
 export function projectStateDir(top, env = process.env) {

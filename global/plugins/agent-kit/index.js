@@ -40,8 +40,11 @@ const STUCK_REPEATS = 3
 
 // ---------------------------------------------------------------- configuration and log
 
+// OpenCode's config directory in OpenCode's order, as bin/opencode-config.mjs (installed apart from
+// this plugin, so not importable here); a test holds the two to the same answer.
 export function configPath(env = process.env) {
-	return env.AGENT_KIT_PLUGIN_CONFIG?.trim() || path.join(env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config'), 'opencode', 'agent-kit', 'plugin.json')
+	const oc = env.OPENCODE_CONFIG_DIR?.trim() || path.join(env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config'), 'opencode')
+	return env.AGENT_KIT_PLUGIN_CONFIG?.trim() || path.join(oc, 'agent-kit', 'plugin.json')
 }
 
 export function loadConfig(env = process.env) {

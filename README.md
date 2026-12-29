@@ -65,6 +65,8 @@ The installer records every file it writes, with a hash, in `~/.config/opencode/
 
 Global instruction files, agent files and plugins are re-read live by every running session. Installing changes every session's prompt at its next request.
 
+The kit's tools and plugin find OpenCode's config directory the way OpenCode 2.6.6 does: `$OPENCODE_CONFIG_DIR` when set, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` (`bin/opencode-config.mjs`). A session that runs on its own config writes its rules, lessons and state there, never into the home config.
+
 ### On another machine
 
 Say **"install agent-kit"** in a chat on that machine. The agent there:

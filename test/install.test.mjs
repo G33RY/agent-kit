@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { load as loadRules, save as saveRules, add as addRule } from '../bin/rules.mjs'
 import { paths, plan, apply, uninstall, refresh, applyOpenChamber, verify } from '../install.mjs'
 import { renderText } from '../lib/render.mjs'
@@ -158,6 +159,16 @@ test('the protected-checks module is installed next to the project-checks tool t
 	assert.ok(fs.existsSync(settings.projectChecks), 'the tool the plugin runs is installed')
 	assert.ok(fs.statSync(p.projectChecksTool).mode & 0o111, 'the wrapper agents run is executable')
 	assert.equal(read(path.join(p.kitHome, 'bin', 'check-guard.mjs')), fs.readFileSync(new URL('../bin/check-guard.mjs', import.meta.url), 'utf8'))
+})
+
+test('every installed kit module loads: nothing it imports is missing from the install', () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
+	const bin = path.join(p.kitHome, 'bin')
+	for (const f of fs.readdirSync(bin).filter((x) => x.endsWith('.mjs'))) {
+		const r = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(path.join(bin, f))})`], { encoding: 'utf8' })
+		assert.equal(r.status, 0, `${f}: ${r.stderr.split('\n').find((l) => /Error/.test(l)) ?? r.stderr}`)
+	}
 })
 
 test('tiers: the planner is pinned to strong, helpers to cheap, and a tier the owner lacks is added without touching theirs', () => {

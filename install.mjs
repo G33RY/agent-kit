@@ -14,6 +14,7 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { renderSystemRules } from './bin/promote-learnings.mjs'
+import { opencodeConfigDir } from './bin/opencode-config.mjs'
 import { KIT, TIER_NAMES, loadTiers, renderFile } from './lib/render.mjs'
 
 export { TIER_NAMES }
@@ -51,7 +52,7 @@ const COMMANDS = [
 ]
 
 export function paths(home = os.homedir(), configDir) {
-	const oc = configDir || process.env.OPENCODE_CONFIG_DIR?.trim() || path.join(process.env.XDG_CONFIG_HOME?.trim() || path.join(home, '.config'), 'opencode')
+	const oc = configDir || opencodeConfigDir(process.env, home)
 	const kitHome = path.join(oc, 'agent-kit')
 	return {
 		oc,
@@ -110,6 +111,7 @@ export function desiredFiles(p) {
 		...tool('promote-learnings', 'promote-learnings gate'),
 		{ target: path.join(p.kitHome, 'bin', 'check-guard.mjs'), content: render('bin/check-guard.mjs'), what: 'protected-checks guard (module of the project-checks tool)' },
 		{ target: path.join(p.kitHome, 'bin', 'prices.mjs'), content: render('bin/prices.mjs'), what: 'list prices for token usage' },
+		{ target: path.join(p.kitHome, 'bin', 'opencode-config.mjs'), content: render('bin/opencode-config.mjs'), what: "OpenCode's config directory (module of the kit's tools)" },
 		{ target: path.join(p.kitHome, 'gate', 'fixed-cases.json'), content: render('gate/fixed-cases.json'), what: "the gate's fixed test set" },
 		{ target: path.join(p.kitHome, 'package.json'), content: json({ name: 'agent-kit-home', private: true, dependencies: DEPS }), what: 'pinned tools: playwright-core (screen), ast-grep (codemods)' },
 	]

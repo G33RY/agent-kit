@@ -3,17 +3,17 @@
 // A candidate never reaches an agent. Step 5's promote-learnings gate replays its
 // triggering failure and the fixed test set, and only then may it become a rule.
 //
-// Store: $AGENT_KIT_LEARNING_DIR/candidates.jsonl (default ~/.config/opencode/learning), append-only.
+// Store: $AGENT_KIT_LEARNING_DIR/candidates.jsonl (default <OpenCode's config dir>/learning), append-only.
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
+import { opencodeConfigDir } from './opencode-config.mjs'
 
 export const MAX_LESSON_CHARS = 240 // one imperative sentence, at most 240 characters
 const ROLES = ['planner', 'builder', 'reviewer', 'usability-reviewer', 'research', 'any']
 const KINDS = ['rule', 'check']
 
 export function learningDir(env = process.env) {
-	return env.AGENT_KIT_LEARNING_DIR?.trim() || path.join(os.homedir(), '.config', 'opencode', 'learning')
+	return env.AGENT_KIT_LEARNING_DIR?.trim() || path.join(opencodeConfigDir(env), 'learning')
 }
 
 export class UsageError extends Error {}
