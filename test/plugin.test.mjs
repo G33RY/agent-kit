@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createAgentKit, parseInstalls, externalHosts, findPlan, ownerValues, DEFAULTS } from '../global/plugins/agent-kit/index.js'
+import { createAgentKit, parseInstalls, externalHosts, findPlan, ownerValues, configPath, DEFAULTS } from '../global/plugins/agent-kit/index.js'
+import { opencodeConfigDir } from '../bin/opencode-config.mjs'
 
 // ---------------------------------------------------------------- fakes
 
@@ -597,4 +598,11 @@ test('a plan with open questions is not settled: the escalation stop still appli
 	sessions.b1.messages = [...open, { type: 'user', text: 'grey' }, { type: 'assistant', text: PLAN }, { type: 'user', text: 'doit' }]
 	await k.onPrompt({ sessionID: 'b1', prompt: { text: 'doit' } })
 	assert.equal(await blocked(k.beforeTool(edit(path.join(dir, 'src/f13.js')))), null, 'the approved plan lifts the gate')
+})
+
+test("the plugin reads its settings from the session's OpenCode config, the same one the kit's tools use", () => {
+	for (const env of [{ OPENCODE_CONFIG_DIR: '/s/oc', XDG_CONFIG_HOME: '/s/xdg' }, { XDG_CONFIG_HOME: '/s/xdg' }, {}]) {
+		assert.equal(configPath(env), path.join(opencodeConfigDir(env), 'agent-kit', 'plugin.json'), JSON.stringify(env))
+	}
+	assert.equal(configPath({ OPENCODE_CONFIG_DIR: '/s/oc' }), '/s/oc/agent-kit/plugin.json')
 })

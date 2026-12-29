@@ -496,3 +496,36 @@ test('restore puts a backup back and backs up the current store first', () => {
 	assert.equal(r.status, 2)
 	assert.match(r.stdout, /no backup/)
 })
+
+// A session on its own OpenCode config: what `rules add` writes, and the home rules it must not touch.
+function configHome() {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-config-'))
+	const home = path.join(root, 'home')
+	const homeRules = path.join(home, '.config', 'opencode', 'rules', 'owner-rules.md')
+	fs.mkdirSync(path.dirname(homeRules), { recursive: true })
+	fs.writeFileSync(homeRules, '# Owner rules\n\n- O1 (global; 2026-01-01, chat): The owner wrote this.\n')
+	const addRule = (env) => {
+		const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(AGENT_KIT_|XDG_CONFIG_HOME$|OPENCODE_CONFIG_DIR$)/.test(k)))
+		return spawnSync(process.execPath, [cli, 'add', '--text', 'Name every test after the behaviour it checks.', '--scope', 'global'], { env: { ...clean, HOME: home, OPENCODE_SESSION_ID: 'ses_test', ...env }, cwd: root, encoding: 'utf8' })
+	}
+	return { root, homeRules, before: fs.readFileSync(homeRules), addRule }
+}
+
+test('with XDG_CONFIG_HOME set, rules add writes into that config and leaves the home rules file byte for byte unchanged', () => {
+	const c = configHome()
+	const xdg = path.join(c.root, 'xdg')
+	const r = c.addRule({ XDG_CONFIG_HOME: xdg })
+	assert.equal(r.status, 0, r.stderr + r.stdout)
+	assert.match(fs.readFileSync(path.join(xdg, 'opencode', 'rules', 'owner-rules.md'), 'utf8'), /Name every test after the behaviour it checks\./)
+	assert.deepEqual(fs.readFileSync(c.homeRules), c.before)
+})
+
+test('with OPENCODE_CONFIG_DIR set, rules add writes there, as OpenCode reads its config from there even when XDG_CONFIG_HOME is set', () => {
+	const c = configHome()
+	const dir = path.join(c.root, 'oc')
+	const r = c.addRule({ OPENCODE_CONFIG_DIR: dir, XDG_CONFIG_HOME: path.join(c.root, 'xdg') })
+	assert.equal(r.status, 0, r.stderr + r.stdout)
+	assert.match(fs.readFileSync(path.join(dir, 'rules', 'owner-rules.md'), 'utf8'), /Name every test after the behaviour it checks\./)
+	assert.ok(!fs.existsSync(path.join(c.root, 'xdg', 'opencode', 'rules')), 'nothing under XDG_CONFIG_HOME')
+	assert.deepEqual(fs.readFileSync(c.homeRules), c.before)
+})
