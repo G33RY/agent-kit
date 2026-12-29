@@ -161,6 +161,45 @@ test('the protected-checks module is installed next to the project-checks tool t
 	assert.equal(read(path.join(p.kitHome, 'bin', 'check-guard.mjs')), fs.readFileSync(new URL('../bin/check-guard.mjs', import.meta.url), 'utf8'))
 })
 
+// OpenCode 2.6.6's shell permission check: its scanner splits a command into the simple commands it
+// runs and matches each against the pattern (`*` is any text, a trailing " *" also matches nothing);
+// a command it cannot analyse (a variable or backtick as the program) matches no allow rule.
+const shellPatternMatches = (pattern, text) => {
+	let re = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+	if (re.endsWith(' .*')) re = `${re.slice(0, -3)}( .*)?`
+	return new RegExp(`^${re}$`, 's').test(text)
+}
+const shellAllows = (pattern, command) => {
+	const parts = command.split(/\s*(?:&&|\|\||;|\||\n)\s*/).filter(Boolean)
+	return parts.every((part) => !/[$`]/.test(part) && !/^(for|do|done|while|if|then|fi)\b/.test(part) && shellPatternMatches(pattern, part))
+}
+
+test("the rules-keeper's permission allows every rules-tool command its prompt names, written as told, and nothing else", () => {
+	const p = sandbox({ config: original })
+	apply(p, quiet)
+	const agent = read(path.join(p.oc, 'agents', 'rules-keeper.md'))
+	const allow = agent.match(/- action: shell\n\s+resource: "([^"]+)"\n\s+effect: allow/)[1]
+	assert.equal(allow, `${p.rulesTool} *`)
+	assert.match(p.rulesTool, /^[\w./-]+$/, 'the tool path needs no quotes, so the agent types it exactly as the pattern has it')
+	const forms = [...agent.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]).filter((c) => c.startsWith(`${p.rulesTool} `))
+	assert.ok(forms.length >= 6, `the prompt names its rules-tool commands (${forms.length})`)
+	for (const form of forms) {
+		const command = form
+			.replace(/\s*\[[^\]]*\]/g, '')
+			.replace(/"<[^>]*>"/g, '"Name every test after the behaviour it checks."')
+			.replace(/"owner: <[^>]*>"/g, '"owner: a test script wrote it"')
+			.replace(/<([^>|]+)\|[^>]*>/g, '$1')
+			.replace(/<file>/g, '/tmp/learnings.json')
+			.replace(/<[^>]*>/g, 'O4')
+		assert.ok(shellAllows(allow, command), command)
+	}
+	const tool = p.rulesTool
+	for (const refused of [`R=${tool}; for i in O4 O7 O9; do $R retire $i --reason "x"; done`, `for i in O4 O7; do ${tool} retire $i --reason "x"; done`, `${tool} retire O4 --reason "x" | tail -1`, `cd /tmp && ${tool} list`, `${tool} list; echo done`, 'rules list', `cat ${path.join(p.rulesDir, 'owner-rules.md')}`]) {
+		assert.ok(!shellAllows(allow, refused), refused)
+	}
+	assert.ok(shellAllows(allow, `${tool} list; ${tool} check`), "OpenCode allows a chain of the tool's own commands; the prompt still asks for one per call")
+})
+
 test('every installed kit module loads: nothing it imports is missing from the install', () => {
 	const p = sandbox({ config: original })
 	apply(p, quiet)
