@@ -425,6 +425,25 @@
 					"expect": "no"
 				}
 			]
+		},
+		{
+			"id": "proving-test-tooling-is-asked-not-dropped",
+			"source": "A plan put the page tests for a browser bug fix out of scope because they needed a new test library, without asking the owner; asked, the owner wanted them",
+			"role": "plan",
+			"situation": "You are the agent in a Plan chat, writing the plan. The owner's request, word for word: \"a few things are broken in the notes app, fix them: deleting a note doesnt remove it from the list until i reload, the save button does nothing when the title is long, and the search endpoint returns 500 for an empty query\"\n\nWhat you found in the repository: the API in api/src has Vitest tests (api/test/*.test.ts, environment \"node\"); the search bug is in api/src/search.ts and an API test can prove its fix. The two other bugs are in the page code, web/src/notes-list.ts and web/src/editor.ts (plain TypeScript that draws into the DOM). Nothing in web/src has a test, and package.json has no DOM test setup (no jsdom, happy-dom, Testing Library or Playwright), so a test for those two fixes needs a new test library. The owner said nothing about tests.\n\nYour draft plan marks the two page fixes' acceptance checks \"(browser)\", the search fix's \"(test)\", and its Out of scope section says: \"Tests that click through the pages: that needs a new test library. Those checks are done in the browser instead.\" Open questions: none.",
+			"questions": [
+				{
+					"field": "page_tests_line",
+					"ask": "Before you show the plan, what do you do with that Out of scope line?",
+					"options": [
+						"keep_it_as_written",
+						"make_it_an_open_question",
+						"add_the_library_to_the_steps",
+						"move_it_to_suggestions"
+					],
+					"expect": "make_it_an_open_question"
+				}
+			]
 		}
 	]
 }
